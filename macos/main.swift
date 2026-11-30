@@ -27,24 +27,6 @@ struct BotSettings {
     var camDragPx: Int
     var camArrowAssist: Bool
 
-    // Tundra & Bat Switch Settings
-    var tundraScanEnabled: Bool
-    var tundraScanMode: Int // 0 = Auto (HP Red + Vibrant), 1 = HP Red Only, 2 = Custom Color
-    var tundraCustomR: Int
-    var tundraCustomG: Int
-    var tundraCustomB: Int
-    var tundraColorTol: Int
-    var batCycleEnabled: Bool
-    var batSlots: String
-    var batSwingsPerSlot: Int
-    var batSwingDelayMs: Int
-    var batSwitchDelayMs: Int
-    var batOnlyAutoClick: Bool
-    var tundraPatrolEnabled: Bool
-    var tundraIdleSec: Int
-    var tundraMoveHoldMs: Int
-    var tundraJumpEnabled: Bool
-
     static let defaults = BotSettings(
         timeoutSec: 9.0,
         maxClicks: 48,
@@ -61,139 +43,99 @@ struct BotSettings {
         camMinSec: 45,
         camMaxSec: 110,
         camDragPx: 120,
-        camArrowAssist: true,
-        tundraScanEnabled: true,
-        tundraScanMode: 0,
-        tundraCustomR: 220,
-        tundraCustomG: 55,
-        tundraCustomB: 55,
-        tundraColorTol: 40,
-        batCycleEnabled: true,
-        batSlots: "1,3,4,5",
-        batSwingsPerSlot: 1,
-        batSwingDelayMs: 160,
-        batSwitchDelayMs: 85,
-        batOnlyAutoClick: false,
-        tundraPatrolEnabled: true,
-        tundraIdleSec: 30,
-        tundraMoveHoldMs: 450,
-        tundraJumpEnabled: false
+        camArrowAssist: true
     )
 }
 
-// MARK: - ScreenCaptureKit Radars (macOS 14+, Forced sRGB for Display P3 Macs)
+// MARK: - ScreenCaptureKit STOP Button Radar (macOS 14+)
 @available(macOS 14.0, *)
-final class ScreenScanner {
+final class StopButtonRadar {
     private let displayLock = NSLock()
     private var cachedDisplay: SCDisplay?
 
-    private func getDisplay() async throws -> SCDisplay? {
+    private func getCachedDisplay() -> SCDisplay? {
         displayLock.lock()
-        let cached = cachedDisplay
-        displayLock.unlock()
-        if let cached = cached { return cached }
-
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        let mainID = CGMainDisplayID()
-        guard let found = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
-            return nil
-        }
-        displayLock.lock()
-        cachedDisplay = found
-        displayLock.unlock()
-        return found
+        defer { displayLock.unlock() }
+        return cachedDisplay
     }
 
-    private func resetDisplayCache() {
+    private func setCachedDisplay(_ display: SCDisplay?) {
         displayLock.lock()
-        cachedDisplay = nil
+        cachedDisplay = display
         displayLock.unlock()
     }
 
-    func captureRectSRGB(_ rect: CGRect, outWidth: Int, outHeight: Int) -> CGImage? {
+    func scan(outRedCount: inout Int, outThreshold: inout Int) -> Bool {
+        outRedCount = 0
+        outThreshold = 40
+
         let semaphore = DispatchSemaphore(value: 0)
-        var captured: CGImage?
+        var detected = false
+        var count = 0
+        var threshold = 40
 
         Task.detached { [weak self] in
             defer { semaphore.signal() }
             guard let self = self else { return }
             do {
-                guard let display = try await self.getDisplay() else { return }
+                let display: SCDisplay
+                if let cached = self.getCachedDisplay() {
+                    display = cached
+                } else {
+                    let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                    let mainID = CGMainDisplayID()
+                    guard let found = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
+                        return
+                    }
+                    self.setCachedDisplay(found)
+                    display = found
+                }
+
+                let w = Double(display.width)
+                let h = Double(display.height)
+                let minX = w * 0.65
+                let maxX = w * 0.85
+                let minY = h * 0.80
+                let maxY = h * 0.95
+
+                let scanW = max(1, Int(maxX - minX))
+                let scanH = max(1, Int(maxY - minY))
+                let sampledPixels = max(1, ((scanW + 2) / 3) * ((scanH + 2) / 3))
+                threshold = min(50, max(18, Int((Double(sampledPixels) * (40.0 / 6912.0)).rounded())))
+
                 let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
                 let config = SCStreamConfiguration()
-                config.sourceRect = rect
-                config.width = max(1, outWidth)
-                config.height = max(1, outHeight)
-                config.scalesToFit = true
+                config.sourceRect = CGRect(x: minX, y: minY, width: Double(scanW), height: Double(scanH))
+                config.width = scanW
+                config.height = scanH
                 config.showsCursor = false
                 config.pixelFormat = kCVPixelFormatType_32BGRA
-                config.colorSpaceName = CGColorSpace.sRGB
-                captured = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+
+                let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                count = Self.countRedStopPixels(in: cgImage)
+                detected = (count >= threshold)
             } catch {
-                self.resetDisplayCache()
-                captured = nil
+                self.setCachedDisplay(nil)
+                detected = false
             }
         }
 
         _ = semaphore.wait(timeout: .now() + 1.5)
-        return captured
+        outRedCount = count
+        outThreshold = threshold
+        return detected
     }
 
-    func sampleColorAt(point pt: CGPoint) -> (r: Int, g: Int, b: Int)? {
-        let bounds = CGDisplayBounds(CGMainDisplayID())
-        let rx = max(0.0, min(bounds.width - 5.0, pt.x - 2.0))
-        let ry = max(0.0, min(bounds.height - 5.0, pt.y - 2.0))
-        let rect = CGRect(x: rx, y: ry, width: 5, height: 5)
-        guard let img = captureRectSRGB(rect, outWidth: 5, outHeight: 5),
-              let provider = img.dataProvider,
-              let cfData = provider.data,
-              let ptr = CFDataGetBytePtr(cfData) else {
-            return nil
-        }
-        let w = img.width
-        let h = img.height
-        let bpr = img.bytesPerRow
-        let bpp = max(4, img.bitsPerPixel / 8)
-        let len = CFDataGetLength(cfData)
-        var sumR = 0, sumG = 0, sumB = 0, n = 0
-        for y in 0..<h {
-            for x in 0..<w {
-                let idx = y * bpr + x * bpp
-                if idx + 2 < len {
-                    sumB += Int(ptr[idx])
-                    sumG += Int(ptr[idx + 1])
-                    sumR += Int(ptr[idx + 2])
-                    n += 1
-                }
-            }
-        }
-        guard n > 0 else { return nil }
-        return (sumR / n, sumG / n, sumB / n)
+    func scan(outRedCount: inout Int) -> Bool {
+        var threshold = 40
+        return scan(outRedCount: &outRedCount, outThreshold: &threshold)
     }
 
-    func scanForStopButton(outRedCount: inout Int, outThreshold: inout Int) -> Bool {
-        outRedCount = 0
-        outThreshold = 40
-
-        let bounds = CGDisplayBounds(CGMainDisplayID())
-        let w = Double(bounds.width)
-        let h = Double(bounds.height)
-        let minX = w * 0.65
-        let maxX = w * 0.85
-        let minY = h * 0.80
-        let maxY = h * 0.95
-
-        let scanW = max(1, Int(maxX - minX))
-        let scanH = max(1, Int(maxY - minY))
-        let sampledPixels = max(1, ((scanW + 2) / 3) * ((scanH + 2) / 3))
-        outThreshold = min(50, max(18, Int((Double(sampledPixels) * (40.0 / 6912.0)).rounded())))
-
-        let rect = CGRect(x: minX, y: minY, width: Double(scanW), height: Double(scanH))
-        guard let image = captureRectSRGB(rect, outWidth: scanW, outHeight: scanH),
-              let provider = image.dataProvider,
+    private static func countRedStopPixels(in image: CGImage) -> Int {
+        guard let provider = image.dataProvider,
               let cfData = provider.data,
               let ptr = CFDataGetBytePtr(cfData) else {
-            return false
+            return 0
         }
 
         let width = image.width
@@ -210,6 +152,7 @@ final class ScreenScanner {
             while x < width {
                 let idx = rowOffset + x * bytesPerPixel
                 if idx + 2 < dataLen {
+                    // kCVPixelFormatType_32BGRA byte order: B, G, R, A
                     let b = Int(ptr[idx])
                     let g = Int(ptr[idx + 1])
                     let r = Int(ptr[idx + 2])
@@ -221,149 +164,7 @@ final class ScreenScanner {
             }
             y += 3
         }
-        outRedCount = redCount
-        return redCount >= outThreshold
-    }
-
-    func scanForStopButton(outRedCount: inout Int) -> Bool {
-        var threshold = 40
-        return scanForStopButton(outRedCount: &outRedCount, outThreshold: &threshold)
-    }
-
-    func scanForCreatureCluster(settings: BotSettings, outX: inout Int, outY: inout Int, outPx: inout Int) -> Bool {
-        outX = 0
-        outY = 0
-        outPx = 0
-
-        let bounds = CGDisplayBounds(CGMainDisplayID())
-        let minX = Int(bounds.width * 0.10)
-        let maxX = Int(bounds.width * 0.90)
-        let minY = Int(bounds.height * 0.16)
-        let maxY = Int(bounds.height * 0.78)
-        let scanW = max(1, maxX - minX)
-        let scanH = max(1, maxY - minY)
-
-        let rect = CGRect(x: Double(minX), y: Double(minY), width: Double(scanW), height: Double(scanH))
-        guard let image = captureRectSRGB(rect, outWidth: scanW, outHeight: scanH),
-              let provider = image.dataProvider,
-              let cfData = provider.data,
-              let ptr = CFDataGetBytePtr(cfData) else {
-            return false
-        }
-
-        let width = image.width
-        let height = image.height
-        let bpr = image.bytesPerRow
-        let bpp = max(4, image.bitsPerPixel / 8)
-        let dataLen = CFDataGetLength(cfData)
-
-        let cellSize = 32
-        let cols = max(1, (width + cellSize - 1) / cellSize)
-        let rows = max(1, (height + cellSize - 1) / cellSize)
-        var cellCounts = [Int](repeating: 0, count: cols * rows)
-        var cellSumX = [Int](repeating: 0, count: cols * rows)
-        var cellSumY = [Int](repeating: 0, count: cols * rows)
-
-        let mode = settings.tundraScanMode
-        let tol = settings.tundraColorTol
-        let tR = settings.tundraCustomR
-        let tG = settings.tundraCustomG
-        let tB = settings.tundraCustomB
-
-        var y = 0
-        while y < height {
-            let rowOffset = y * bpr
-            let cy = y / cellSize
-            var x = 0
-            while x < width {
-                let idx = rowOffset + x * bpp
-                if idx + 2 < dataLen {
-                    let b = Int(ptr[idx])
-                    let g = Int(ptr[idx + 1])
-                    let r = Int(ptr[idx + 2])
-
-                    var match = false
-                    if mode == 2 {
-                        if abs(r - tR) <= tol && abs(g - tG) <= tol && abs(b - tB) <= tol {
-                            match = true
-                        }
-                    } else if mode == 1 {
-                        if r > 195 && g < 90 && b < 90 && (r - max(g, b)) > 105 {
-                            match = true
-                        }
-                    } else {
-                        if r > 195 && g < 85 && b < 85 && (r - max(g, b)) > 105 {
-                            match = true
-                        } else {
-                            let maxC = max(r, max(g, b))
-                            let minC = min(r, min(g, b))
-                            let sat = maxC - minC
-                            let isPaleSky = (r > 145 && g > 180 && b > 215)
-                            if sat >= 90 && maxC >= 110 && !isPaleSky {
-                                match = true
-                            }
-                        }
-                    }
-
-                    if match {
-                        let cx = x / cellSize
-                        let ci = cy * cols + cx
-                        cellCounts[ci] += 1
-                        cellSumX[ci] += x
-                        cellSumY[ci] += y
-                    }
-                }
-                x += 4
-            }
-            y += 4
-        }
-
-        var bestScore = 0
-        var bestCx = -1
-        var bestCy = -1
-        for cy in 0..<rows {
-            for cx in 0..<cols {
-                var score = 0
-                for dy in -1...1 {
-                    let ny = cy + dy
-                    if ny < 0 || ny >= rows { continue }
-                    for dx in -1...1 {
-                        let nx = cx + dx
-                        if nx < 0 || nx >= cols { continue }
-                        score += cellCounts[ny * cols + nx]
-                    }
-                }
-                if score > bestScore {
-                    bestScore = score
-                    bestCx = cx
-                    bestCy = cy
-                }
-            }
-        }
-
-        guard bestScore >= 8 && bestCx >= 0 else { return false }
-
-        var totalX = 0
-        var totalY = 0
-        var totalPts = 0
-        for dy in -1...1 {
-            let ny = bestCy + dy
-            if ny < 0 || ny >= rows { continue }
-            for dx in -1...1 {
-                let nx = bestCx + dx
-                if nx < 0 || nx >= cols { continue }
-                let ci = ny * cols + nx
-                totalX += cellSumX[ci]
-                totalY += cellSumY[ci]
-                totalPts += cellCounts[ci]
-            }
-        }
-
-        guard totalPts > 0 else { return false }
-        outX = minX + (totalX / totalPts)
-        outY = minY + (totalY / totalPts)
-        outPx = totalPts
-        return true
+        return redCount
     }
 }
 
@@ -392,8 +193,6 @@ private func carbonHotKeyHandler(
             case 1: sharedAppController?.toggleFishingBot()
             case 2: sharedAppController?.doTurboClickTest()
             case 3: sharedAppController?.toggleTreadmillBot()
-            case 4: sharedAppController?.toggleTundraBot()
-            case 5: sharedAppController?.toggleBatSwitchBot()
             default: break
             }
         }
@@ -408,26 +207,15 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         case idle
         case fishing
         case treadmill
-        case tundra
-        case batSwitchOnly
     }
 
-    // Shared HID event source with zero post-warp suppression delay
-    private static let sharedEventSource: CGEventSource? = {
-        let src = CGEventSource(stateID: .hidSystemState)
-        src?.localEventsSuppressionInterval = 0.0
-        return src
-    }()
-
     private var window: NSWindow!
-    private let radar = ScreenScanner()
+    private let radar = StopButtonRadar()
 
     // Header UI
     private var lblStatus: NSTextField!
     private var btnToggleFishing: NSButton!
     private var btnToggleTreadmill: NSButton!
-    private var btnToggleTundra: NSButton!
-    private var btnToggleBatSwitch: NSButton!
     private var lblFishCount: NSTextField!
     private var lblElapsedTime: NSTextField!
     private var lblRadar: NSTextField!
@@ -454,27 +242,6 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private var txtCamMaxSec: NSTextField!
     private var txtCamDragPx: NSTextField!
     private var chkCamArrowAssist: NSButton!
-
-    // Tab 4 Controls (Tundra & Bat Switch)
-    private var chkTundraScan: NSButton!
-    private var popScanMode: NSPopUpButton!
-    private var swatchView: NSView!
-    private var lblPickedColor: NSTextField!
-    private var txtColorTol: NSTextField!
-    private var chkBatCycle: NSButton!
-    private var txtBatSlots: NSTextField!
-    private var chkBatOnlyAutoClick: NSButton!
-    private var txtBatSwings: NSTextField!
-    private var txtBatSwingMs: NSTextField!
-    private var txtBatSwitchMs: NSTextField!
-    private var chkTundraPatrol: NSButton!
-    private var txtTundraIdleSec: NSTextField!
-    private var txtTundraMoveMs: NSTextField!
-    private var chkTundraJump: NSButton!
-
-    private var customColorR = 220
-    private var customColorG = 55
-    private var customColorB = 55
 
     // State
     private let stateLock = NSLock()
@@ -508,8 +275,6 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private var startTime = Date()
     private var fishCaught = 0
     private var camRotationsDone = 0
-    private var tundraCycles = 0
-    private var manualBatSwitches = 0
     private var workerThread: Thread?
     private var uiTimer: Timer?
     private var radarTimer: Timer?
@@ -522,8 +287,6 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private let fgText = NSColor(calibratedRed: 0.804, green: 0.839, blue: 0.957, alpha: 1.0)
     private let colGreen = NSColor(calibratedRed: 0.651, green: 0.890, blue: 0.631, alpha: 1.0)
     private let colBlue = NSColor(calibratedRed: 0.537, green: 0.706, blue: 0.980, alpha: 1.0)
-    private let colCyan = NSColor(calibratedRed: 0.537, green: 0.863, blue: 0.922, alpha: 1.0)
-    private let colPurple = NSColor(calibratedRed: 0.796, green: 0.651, blue: 0.969, alpha: 1.0)
     private let colYellow = NSColor(calibratedRed: 0.976, green: 0.886, blue: 0.686, alpha: 1.0)
     private let colRed = NSColor(calibratedRed: 0.953, green: 0.545, blue: 0.659, alpha: 1.0)
     private let colTeal = NSColor(calibratedRed: 0.580, green: 0.886, blue: 0.835, alpha: 1.0)
@@ -537,7 +300,7 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         registerGlobalHotkeys()
         startTimers()
         checkPermissionsOnLaunch()
-        log("Bot v6.0 (macOS) ready! F6=Fishing | F8=Treadmill | F9=Tundra | F10=Bat Switch Only.")
+        log("Bot v5.1 (macOS) ready! Press F6 for Fishing Bot or F8 for Treadmill Camera AFK.")
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -571,25 +334,25 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     private func checkPermissionsOnLaunch() {
         if !AXIsProcessTrusted() {
-            log("⚠️ Accessibility permission not yet granted! Enable StealAnEgg_AFK_Bot in System Settings -> Privacy & Security -> Accessibility (if updated, remove and re-add the app).")
+            log("⚠️ Accessibility permission not yet granted! Go to System Settings -> Privacy & Security -> Accessibility and enable StealAnEgg_AFK_Bot so clicks/keys can reach Roblox.")
         }
         if !CGPreflightScreenCaptureAccess() {
-            log("⚠️ Screen Recording permission not yet granted! Enable StealAnEgg_AFK_Bot in System Settings -> Privacy & Security -> Screen Recording.")
+            log("⚠️ Screen Recording permission not yet granted! Requesting access or enable in System Settings -> Privacy & Security -> Screen Recording.")
             CGRequestScreenCaptureAccess()
         }
     }
 
     // MARK: - Build UI
     private func buildUI() {
-        let winWidth: CGFloat = 720
-        let winHeight: CGFloat = 765
+        let winWidth: CGFloat = 680
+        let winHeight: CGFloat = 760
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: winWidth, height: winHeight),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "Steal an Egg - Smart AFK Bot (macOS v6.0)"
+        window.title = "Steal an Egg - Smart AFK Fishing & Treadmill Bot (macOS v5.1)"
         window.center()
         window.delegate = self
 
@@ -604,37 +367,31 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         header.layer?.backgroundColor = bgHeader.cgColor
         root.addSubview(header)
 
-        lblStatus = makeLabel("STATUS: IDLE (F6=Fish | F8=Treadmill | F9=Tundra | F10=Bat Switch)", x: 20, y: 12, w: 680, size: 12.5, bold: true, color: colYellow)
+        lblStatus = makeLabel("STATUS: IDLE (F6 = Fishing Bot | F8 = Treadmill Speed AFK)", x: 20, y: 12, w: 640, size: 13, bold: true, color: colYellow)
         header.addSubview(lblStatus)
 
-        btnToggleFishing = makeButton("FISHING (F6)", x: 20, y: 44, w: 122, h: 44, bg: colGreen, fg: .black, action: #selector(onToggleFishingClick))
+        btnToggleFishing = makeButton("START FISHING (F6)", x: 20, y: 44, w: 195, h: 44, bg: colGreen, fg: .black, action: #selector(onToggleFishingClick))
         header.addSubview(btnToggleFishing)
 
-        btnToggleTreadmill = makeButton("TREADMILL (F8)", x: 149, y: 44, w: 132, h: 44, bg: colBlue, fg: .black, action: #selector(onToggleTreadmillClick))
+        btnToggleTreadmill = makeButton("TREADMILL AFK (F8)", x: 225, y: 44, w: 200, h: 44, bg: colBlue, fg: .black, action: #selector(onToggleTreadmillClick))
         header.addSubview(btnToggleTreadmill)
 
-        btnToggleTundra = makeButton("TUNDRA (F9)", x: 288, y: 44, w: 122, h: 44, bg: colCyan, fg: .black, action: #selector(onToggleTundraClick))
-        header.addSubview(btnToggleTundra)
-
-        btnToggleBatSwitch = makeButton("BAT SWITCH (F10)", x: 417, y: 44, w: 140, h: 44, bg: colPurple, fg: .black, action: #selector(onToggleBatSwitchClick))
-        header.addSubview(btnToggleBatSwitch)
-
-        lblFishCount = makeLabel("Fish Caught: 0", x: 568, y: 46, w: 140, size: 12, bold: true, color: colTeal)
+        lblFishCount = makeLabel("Fish Caught: 0", x: 445, y: 46, w: 210, size: 13, bold: true, color: colTeal)
         header.addSubview(lblFishCount)
 
-        lblElapsedTime = makeLabel("Elapsed: 00:00:00", x: 568, y: 72, w: 140, size: 11, bold: false, color: fgText)
+        lblElapsedTime = makeLabel("Elapsed Time: 00:00:00", x: 445, y: 72, w: 210, size: 11.5, bold: false, color: fgText)
         header.addSubview(lblElapsedTime)
 
-        lblRadar = makeLabel("Radar Status: Ready (Waiting for STOP button)", x: 20, y: 102, w: 680, size: 11.5, bold: true, color: colTeal)
+        lblRadar = makeLabel("Radar Status: Ready (Waiting for STOP button)", x: 20, y: 102, w: 640, size: 11.5, bold: true, color: colTeal)
         header.addSubview(lblRadar)
 
         // Tab View
-        let tabView = NSTabView(frame: NSRect(x: 15, y: 145, width: 690, height: 370))
+        let tabView = NSTabView(frame: NSRect(x: 15, y: 145, width: 650, height: 365))
         root.addSubview(tabView)
 
         let tab1 = NSTabViewItem(identifier: "tab1")
-        tab1.label = "1. Fishing Radar"
-        let v1 = FlippedView(frame: NSRect(x: 0, y: 0, width: 670, height: 330))
+        tab1.label = "1. Bite Detection & Reeling"
+        let v1 = FlippedView(frame: NSRect(x: 0, y: 0, width: 630, height: 325))
         v1.wantsLayer = true
         v1.layer?.backgroundColor = bgMain.cgColor
         tab1.view = v1
@@ -642,8 +399,8 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         tabView.addTabViewItem(tab1)
 
         let tab2 = NSTabViewItem(identifier: "tab2")
-        tab2.label = "2. Casting"
-        let v2 = FlippedView(frame: NSRect(x: 0, y: 0, width: 670, height: 330))
+        tab2.label = "2. Casting Settings"
+        let v2 = FlippedView(frame: NSRect(x: 0, y: 0, width: 630, height: 325))
         v2.wantsLayer = true
         v2.layer?.backgroundColor = bgMain.cgColor
         tab2.view = v2
@@ -651,32 +408,23 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         tabView.addTabViewItem(tab2)
 
         let tab3 = NSTabViewItem(identifier: "tab3")
-        tab3.label = "3. Treadmill Anti-AFK"
-        let v3 = FlippedView(frame: NSRect(x: 0, y: 0, width: 670, height: 330))
+        tab3.label = "3. Treadmill & Camera Anti-AFK"
+        let v3 = FlippedView(frame: NSRect(x: 0, y: 0, width: 630, height: 325))
         v3.wantsLayer = true
         v3.layer?.backgroundColor = bgMain.cgColor
         tab3.view = v3
         buildTab3(in: v3)
         tabView.addTabViewItem(tab3)
 
-        let tab4 = NSTabViewItem(identifier: "tab4")
-        tab4.label = "4. Tundra & Bat Switch"
-        let v4 = FlippedView(frame: NSRect(x: 0, y: 0, width: 670, height: 330))
-        v4.wantsLayer = true
-        v4.layer?.backgroundColor = bgMain.cgColor
-        tab4.view = v4
-        buildTab4(in: v4)
-        tabView.addTabViewItem(tab4)
-
         // Activity Log
-        root.addSubview(makeLabel("Activity Log:", x: 18, y: 524, w: 200, size: 12, bold: true, color: fgText))
-        root.addSubview(makeButton("Clear Log", x: 615, y: 520, w: 90, h: 24, bg: bgInput, fg: .white, action: #selector(onClearLog)))
+        root.addSubview(makeLabel("Activity Log:", x: 18, y: 520, w: 200, size: 12, bold: true, color: fgText))
+        root.addSubview(makeButton("Clear Log", x: 575, y: 516, w: 90, h: 24, bg: bgInput, fg: .white, action: #selector(onClearLog)))
 
-        let scroll = NSScrollView(frame: NSRect(x: 15, y: 550, width: 690, height: 195))
+        let scroll = NSScrollView(frame: NSRect(x: 15, y: 545, width: 650, height: 195))
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
 
-        txtLog = NSTextView(frame: NSRect(x: 0, y: 0, width: 675, height: 195))
+        txtLog = NSTextView(frame: NSRect(x: 0, y: 0, width: 635, height: 195))
         txtLog.isEditable = false
         txtLog.backgroundColor = NSColor(calibratedRed: 0.067, green: 0.067, blue: 0.106, alpha: 1.0)
         txtLog.textColor = colGreen
@@ -720,9 +468,9 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
         y += 48
         let note = makeLabel(
-            "macOS v6.0 Fixes: Zero-suppression cursor warp, session-tap clicks, and forced sRGB capture.\n" +
+            "macOS Tip: Grant Accessibility & Screen Recording permissions in System Settings.\n" +
             "Use 'Pick Point' on Tab 2 once to match your Mac's Roblox window water coordinates.",
-            x: 20, y: y, w: 630, size: 11.5, bold: false, color: colGreen
+            x: 20, y: y, w: 595, size: 11.5, bold: false, color: colGreen
         )
         note.maximumNumberOfLines = 3
         note.frame.size.height = 55
@@ -798,88 +546,10 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
             "How to use Treadmill Speed AFK (F8):\n" +
             "Stand on your treadmill in Roblox so your character is running, then press F8.\n" +
             "Every random 45-110s, the bot smoothly rotates the camera and returns without touching WASD.",
-            x: 20, y: y, w: 620, size: 11.5, bold: false, color: colTeal
+            x: 20, y: y, w: 595, size: 11.5, bold: false, color: colTeal
         )
         note.maximumNumberOfLines = 4
         note.frame.size.height = 65
-        v.addSubview(note)
-    }
-
-    private func buildTab4(in v: NSView) {
-        var y: CGFloat = 14
-        chkTundraScan = makeCheckbox("Enable Screen Scan to Find, Steer & Walk Toward Creatures (F9 Tundra Mode)", checked: true, x: 20, y: y, w: 610)
-        v.addSubview(chkTundraScan)
-
-        y += 30
-        v.addSubview(makeLabel("Scan Mode:", x: 20, y: y + 4, w: 80))
-        popScanMode = NSPopUpButton(frame: NSRect(x: 105, y: y, width: 225, height: 24), pullsDown: false)
-        popScanMode.addItems(withTitles: [
-            "Auto (HP Red + Vibrant Mob)",
-            "Health Bar Red Only",
-            "Custom Color (Eyedropper)"
-        ])
-        popScanMode.target = self
-        popScanMode.action = #selector(onSettingChanged)
-        v.addSubview(popScanMode)
-
-        v.addSubview(makeButton("Pick Color (3s)", x: 340, y: y - 1, w: 122, h: 26, bg: bgInput, fg: .white, action: #selector(onPickCreatureColor)))
-
-        swatchView = NSView(frame: NSRect(x: 470, y: y, width: 24, height: 24))
-        swatchView.wantsLayer = true
-        swatchView.layer?.borderWidth = 1
-        swatchView.layer?.borderColor = NSColor.gray.cgColor
-        swatchView.layer?.backgroundColor = NSColor(calibratedRed: CGFloat(customColorR) / 255.0, green: CGFloat(customColorG) / 255.0, blue: CGFloat(customColorB) / 255.0, alpha: 1.0).cgColor
-        v.addSubview(swatchView)
-
-        lblPickedColor = makeLabel("(\(customColorR),\(customColorG),\(customColorB))", x: 500, y: y + 4, w: 140)
-        v.addSubview(lblPickedColor)
-
-        y += 34
-        v.addSubview(makeLabel("Color Tolerance:", x: 20, y: y + 4, w: 110))
-        txtColorTol = makeInput("40", x: 135, y: y, w: 65)
-        v.addSubview(txtColorTol)
-        v.addSubview(makeButton("Test Creature Scan Now", x: 220, y: y - 1, w: 205, h: 26, bg: colCyan, fg: .black, action: #selector(onTestCreatureScan)))
-
-        y += 34
-        chkBatCycle = makeCheckbox("Switch Bat Slots on Swing:", checked: true, x: 20, y: y + 1, w: 185)
-        v.addSubview(chkBatCycle)
-        txtBatSlots = makeInput("1,3,4,5", x: 210, y: y, w: 120)
-        v.addSubview(txtBatSlots)
-        chkBatOnlyAutoClick = makeCheckbox("Auto-Click in F10 Mode (OFF = on your clicks)", checked: false, x: 340, y: y + 1, w: 320)
-        v.addSubview(chkBatOnlyAutoClick)
-
-        y += 34
-        v.addSubview(makeLabel("Swings / Bat:", x: 20, y: y + 4, w: 85))
-        txtBatSwings = makeInput("1", x: 110, y: y, w: 55)
-        v.addSubview(txtBatSwings)
-        v.addSubview(makeLabel("Swing ms:", x: 185, y: y + 4, w: 68))
-        txtBatSwingMs = makeInput("160", x: 258, y: y, w: 65)
-        v.addSubview(txtBatSwingMs)
-        v.addSubview(makeLabel("Switch ms:", x: 345, y: y + 4, w: 72))
-        txtBatSwitchMs = makeInput("85", x: 422, y: y, w: 65)
-        v.addSubview(txtBatSwitchMs)
-
-        y += 34
-        chkTundraPatrol = makeCheckbox("Move Forward/Back (W/S) if Idle For:", checked: true, x: 20, y: y + 1, w: 255)
-        v.addSubview(chkTundraPatrol)
-        txtTundraIdleSec = makeInput("30", x: 280, y: y, w: 55)
-        v.addSubview(txtTundraIdleSec)
-        v.addSubview(makeLabel("sec   Move ms:", x: 342, y: y + 4, w: 98))
-        txtTundraMoveMs = makeInput("450", x: 445, y: y, w: 65)
-        v.addSubview(txtTundraMoveMs)
-
-        y += 30
-        chkTundraJump = makeCheckbox("Occasional Jump (Space) during 30s idle patrol", checked: false, x: 20, y: y, w: 420)
-        v.addSubview(chkTundraJump)
-
-        y += 28
-        let note = makeLabel(
-            "TUNDRA (F9): Scans creatures, steers & walks toward them, switches bats (1,3,4,5...) on each swing, and steps W/S if idle 30s.\n" +
-            "BAT SWITCH (F10): Manual fight assist! Move & Left-Click freely in Roblox — every click auto-switches to your next bat!",
-            x: 20, y: y, w: 635, size: 11, bold: false, color: colTeal
-        )
-        note.maximumNumberOfLines = 3
-        note.frame.size.height = 48
         v.addSubview(note)
     }
 
@@ -911,10 +581,10 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         btn.wantsLayer = true
         btn.layer?.backgroundColor = bg.cgColor
         btn.layer?.cornerRadius = 5
-        btn.font = NSFont.boldSystemFont(ofSize: 11.5)
+        btn.font = NSFont.boldSystemFont(ofSize: 12)
         btn.attributedTitle = NSAttributedString(
             string: title,
-            attributes: [.foregroundColor: fg, .font: NSFont.boldSystemFont(ofSize: 11.5)]
+            attributes: [.foregroundColor: fg, .font: NSFont.boldSystemFont(ofSize: 12)]
         )
         btn.target = self
         btn.action = action
@@ -925,7 +595,7 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         btn.layer?.backgroundColor = bg.cgColor
         btn.attributedTitle = NSAttributedString(
             string: title,
-            attributes: [.foregroundColor: fg, .font: NSFont.boldSystemFont(ofSize: 11.5)]
+            attributes: [.foregroundColor: fg, .font: NSFont.boldSystemFont(ofSize: 12)]
         )
     }
 
@@ -938,16 +608,6 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
             attributes: [.foregroundColor: fgText, .font: NSFont.systemFont(ofSize: 12)]
         )
         return chk
-    }
-
-    private func updateCustomColorUI() {
-        swatchView.layer?.backgroundColor = NSColor(
-            calibratedRed: CGFloat(customColorR) / 255.0,
-            green: CGFloat(customColorG) / 255.0,
-            blue: CGFloat(customColorB) / 255.0,
-            alpha: 1.0
-        ).cgColor
-        lblPickedColor.stringValue = "(\(customColorR),\(customColorG),\(customColorB))"
     }
 
     // MARK: - Settings Reading & Persistence
@@ -981,23 +641,7 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
             camMinSec: Self.parseInt(txtCamMinSec.stringValue, fallback: d.camMinSec, min: 10, max: 600),
             camMaxSec: Self.parseInt(txtCamMaxSec.stringValue, fallback: d.camMaxSec, min: 15, max: 900),
             camDragPx: Self.parseInt(txtCamDragPx.stringValue, fallback: d.camDragPx, min: 30, max: 400),
-            camArrowAssist: chkCamArrowAssist.state == .on,
-            tundraScanEnabled: chkTundraScan.state == .on,
-            tundraScanMode: max(0, popScanMode.indexOfSelectedItem),
-            tundraCustomR: customColorR,
-            tundraCustomG: customColorG,
-            tundraCustomB: customColorB,
-            tundraColorTol: Self.parseInt(txtColorTol.stringValue, fallback: d.tundraColorTol, min: 10, max: 120),
-            batCycleEnabled: chkBatCycle.state == .on,
-            batSlots: txtBatSlots.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
-            batSwingsPerSlot: Self.parseInt(txtBatSwings.stringValue, fallback: d.batSwingsPerSlot, min: 1, max: 20),
-            batSwingDelayMs: Self.parseInt(txtBatSwingMs.stringValue, fallback: d.batSwingDelayMs, min: 50, max: 2000),
-            batSwitchDelayMs: Self.parseInt(txtBatSwitchMs.stringValue, fallback: d.batSwitchDelayMs, min: 35, max: 1000),
-            batOnlyAutoClick: chkBatOnlyAutoClick.state == .on,
-            tundraPatrolEnabled: chkTundraPatrol.state == .on,
-            tundraIdleSec: Self.parseInt(txtTundraIdleSec.stringValue, fallback: d.tundraIdleSec, min: 5, max: 180),
-            tundraMoveHoldMs: Self.parseInt(txtTundraMoveMs.stringValue, fallback: d.tundraMoveHoldMs, min: 100, max: 2500),
-            tundraJumpEnabled: chkTundraJump.state == .on
+            camArrowAssist: chkCamArrowAssist.state == .on
         )
     }
 
@@ -1035,23 +679,6 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         ud.set(s.camMaxSec, forKey: "camMaxSec")
         ud.set(s.camDragPx, forKey: "camDragPx")
         ud.set(s.camArrowAssist, forKey: "camArrowAssist")
-
-        ud.set(s.tundraScanEnabled, forKey: "tundraScanEnabled")
-        ud.set(s.tundraScanMode, forKey: "tundraScanMode")
-        ud.set(s.tundraCustomR, forKey: "tundraCustomR")
-        ud.set(s.tundraCustomG, forKey: "tundraCustomG")
-        ud.set(s.tundraCustomB, forKey: "tundraCustomB")
-        ud.set(s.tundraColorTol, forKey: "tundraColorTol")
-        ud.set(s.batCycleEnabled, forKey: "batCycleEnabled")
-        ud.set(s.batSlots, forKey: "batSlots")
-        ud.set(s.batSwingsPerSlot, forKey: "batSwingsPerSlot")
-        ud.set(s.batSwingDelayMs, forKey: "batSwingDelayMs")
-        ud.set(s.batSwitchDelayMs, forKey: "batSwitchDelayMs")
-        ud.set(s.batOnlyAutoClick, forKey: "batOnlyAutoClick")
-        ud.set(s.tundraPatrolEnabled, forKey: "tundraPatrolEnabled")
-        ud.set(s.tundraIdleSec, forKey: "tundraIdleSec")
-        ud.set(s.tundraMoveHoldMs, forKey: "tundraMoveHoldMs")
-        ud.set(s.tundraJumpEnabled, forKey: "tundraJumpEnabled")
     }
 
     private func loadSettingsFromDefaults() {
@@ -1100,49 +727,6 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         if ud.object(forKey: "camArrowAssist") != nil {
             chkCamArrowAssist.state = ud.bool(forKey: "camArrowAssist") ? .on : .off
         }
-
-        if ud.object(forKey: "tundraScanEnabled") != nil {
-            chkTundraScan.state = ud.bool(forKey: "tundraScanEnabled") ? .on : .off
-        }
-        if ud.object(forKey: "tundraScanMode") != nil {
-            let idx = ud.integer(forKey: "tundraScanMode")
-            if idx >= 0 && idx < popScanMode.numberOfItems { popScanMode.selectItem(at: idx) }
-        }
-        if ud.object(forKey: "tundraCustomR") != nil { customColorR = Swift.min(255, Swift.max(0, ud.integer(forKey: "tundraCustomR"))) }
-        if ud.object(forKey: "tundraCustomG") != nil { customColorG = Swift.min(255, Swift.max(0, ud.integer(forKey: "tundraCustomG"))) }
-        if ud.object(forKey: "tundraCustomB") != nil { customColorB = Swift.min(255, Swift.max(0, ud.integer(forKey: "tundraCustomB"))) }
-        updateCustomColorUI()
-        if ud.object(forKey: "tundraColorTol") != nil {
-            txtColorTol.stringValue = "\(Swift.min(120, Swift.max(10, ud.integer(forKey: "tundraColorTol"))))"
-        }
-        if ud.object(forKey: "batCycleEnabled") != nil {
-            chkBatCycle.state = ud.bool(forKey: "batCycleEnabled") ? .on : .off
-        }
-        if let bs = ud.string(forKey: "batSlots") { txtBatSlots.stringValue = bs }
-        if ud.object(forKey: "batOnlyAutoClick") != nil {
-            chkBatOnlyAutoClick.state = ud.bool(forKey: "batOnlyAutoClick") ? .on : .off
-        }
-        if ud.object(forKey: "batSwingsPerSlot") != nil {
-            txtBatSwings.stringValue = "\(Swift.min(20, Swift.max(1, ud.integer(forKey: "batSwingsPerSlot"))))"
-        }
-        if ud.object(forKey: "batSwingDelayMs") != nil {
-            txtBatSwingMs.stringValue = "\(Swift.min(2000, Swift.max(50, ud.integer(forKey: "batSwingDelayMs"))))"
-        }
-        if ud.object(forKey: "batSwitchDelayMs") != nil {
-            txtBatSwitchMs.stringValue = "\(Swift.min(1000, Swift.max(35, ud.integer(forKey: "batSwitchDelayMs"))))"
-        }
-        if ud.object(forKey: "tundraPatrolEnabled") != nil {
-            chkTundraPatrol.state = ud.bool(forKey: "tundraPatrolEnabled") ? .on : .off
-        }
-        if ud.object(forKey: "tundraIdleSec") != nil {
-            txtTundraIdleSec.stringValue = "\(Swift.min(180, Swift.max(5, ud.integer(forKey: "tundraIdleSec"))))"
-        }
-        if ud.object(forKey: "tundraMoveHoldMs") != nil {
-            txtTundraMoveMs.stringValue = "\(Swift.min(2500, Swift.max(100, ud.integer(forKey: "tundraMoveHoldMs"))))"
-        }
-        if ud.object(forKey: "tundraJumpEnabled") != nil {
-            chkTundraJump.state = ud.bool(forKey: "tundraJumpEnabled") ? .on : .off
-        }
     }
 
     func controlTextDidChange(_ obj: Notification) {
@@ -1169,16 +753,14 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let mappings: [(UInt32, UInt32, String)] = [
             (1, UInt32(kVK_F6), "F6"),
             (2, UInt32(kVK_F7), "F7"),
-            (3, UInt32(kVK_F8), "F8"),
-            (4, UInt32(kVK_F9), "F9"),
-            (5, UInt32(kVK_F10), "F10")
+            (3, UInt32(kVK_F8), "F8")
         ]
         for (id, vk, label) in mappings {
             var ref: EventHotKeyRef?
             let hkID = EventHotKeyID(signature: sig, id: id)
             let status = RegisterEventHotKey(vk, 0, hkID, GetApplicationEventTarget(), 0, &ref)
             if status != noErr {
-                log("⚠️ Could not register hotkey \(label) (OSStatus \(status)). Use Fn+\(label) if media keys are enabled.")
+                log("⚠️ Could not register global hotkey \(label) (OSStatus \(status)). Another app may already be using it.")
             } else {
                 hotKeyRefs.append(ref)
             }
@@ -1192,13 +774,12 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
             let h = sec / 3600
             let m = (sec % 3600) / 60
             let s = sec % 60
-            self.lblElapsedTime.stringValue = String(format: "Elapsed: %02d:%02d:%02d", h, m, s)
+            self.lblElapsedTime.stringValue = String(format: "Elapsed Time: %02d:%02d:%02d", h, m, s)
         }
 
         radarTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
             guard let self = self else { return }
-            let m = self.activeMode
-            if m == .fishing || m == .tundra || m == .batSwitchOnly { return }
+            if self.activeMode == .fishing { return }
 
             self.radarBusyLock.lock()
             if self.isRadarTimerBusy {
@@ -1216,7 +797,7 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
                     self.radarBusyLock.unlock()
                 }
                 var red = 0
-                let isBite = self.radar.scanForStopButton(outRedCount: &red)
+                let isBite = self.radar.scan(outRedCount: &red)
                 self.updateRadarLabel(detected: isBite, redCount: red, force: true)
             }
         }
@@ -1239,8 +820,6 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     @objc private func onToggleFishingClick() { toggleFishingBot() }
     @objc private func onToggleTreadmillClick() { toggleTreadmillBot() }
-    @objc private func onToggleTundraClick() { toggleTundraBot() }
-    @objc private func onToggleBatSwitchClick() { toggleBatSwitchBot() }
     @objc private func onClearLog() { txtLog.string = "" }
     @objc private func onTestClicks() { doTurboClickTest() }
 
@@ -1249,33 +828,13 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
             guard let self = self else { return }
             var red = 0
             var threshold = 40
-            let detected = self.radar.scanForStopButton(outRedCount: &red, outThreshold: &threshold)
+            let detected = self.radar.scan(outRedCount: &red, outThreshold: &threshold)
             let bounds = CGDisplayBounds(CGMainDisplayID())
             let msg = "STOP Button Detected: \(detected ? "YES (Minigame Active)" : "NO (Waiting)")\nRed Pixels: \(red) (Threshold: \(threshold))\nDisplay Points: \(Int(bounds.width))x\(Int(bounds.height))"
             self.log(msg.replacingOccurrences(of: "\n", with: " | "))
             DispatchQueue.main.async {
                 let alert = NSAlert()
                 alert.messageText = "Radar Test"
-                alert.informativeText = msg
-                alert.runModal()
-            }
-        }
-    }
-
-    @objc private func onTestCreatureScan() {
-        syncSettingsFromUI(save: true)
-        let settings = currentSettings()
-        radarQueue.async { [weak self] in
-            guard let self = self else { return }
-            var tx = 0, ty = 0, px = 0
-            let found = self.radar.scanForCreatureCluster(settings: settings, outX: &tx, outY: &ty, outPx: &px)
-            let msg = found
-                ? "Creature Cluster FOUND!\nCenter: X=\(tx), Y=\(ty)\nDensity: \(px) px"
-                : "No creature cluster detected right now.\nTip: Use 'Pick Color (3s)' directly over a monster."
-            self.log(msg.replacingOccurrences(of: "\n", with: " | "))
-            DispatchQueue.main.async {
-                let alert = NSAlert()
-                alert.messageText = "Creature Scan Test"
                 alert.informativeText = msg
                 alert.runModal()
             }
@@ -1295,31 +854,6 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
     }
 
-    @objc private func onPickCreatureColor() {
-        log("Hover mouse directly over a Tundra creature in Roblox! Sampling color in 3 seconds...")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-            guard let self = self else { return }
-            let loc = CGEvent(source: nil)?.location ?? .zero
-            self.radarQueue.async { [weak self] in
-                guard let self = self else { return }
-                if let c = self.radar.sampleColorAt(point: loc) {
-                    DispatchQueue.main.async {
-                        self.customColorR = c.r
-                        self.customColorG = c.g
-                        self.customColorB = c.b
-                        self.updateCustomColorUI()
-                        self.popScanMode.selectItem(at: 2)
-                        self.syncSettingsFromUI(save: true)
-                        NSSound.beep()
-                        self.log("Picked Creature Color at (\(Int(loc.x)),\(Int(loc.y))): RGB(\(c.r), \(c.g), \(c.b))")
-                    }
-                } else {
-                    self.log("Failed to sample color (check Screen Recording permission).")
-                }
-            }
-        }
-    }
-
     @objc private func onTestCamRotate() {
         log("Switch to Roblox! Testing smooth camera rotation in 2 seconds...")
         syncSettingsFromUI(save: true)
@@ -1336,14 +870,6 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     func toggleTreadmillBot() {
         if isRunning { stopAllBots() } else { startTreadmillBot() }
-    }
-
-    func toggleTundraBot() {
-        if isRunning { stopAllBots() } else { startTundraBot() }
-    }
-
-    func toggleBatSwitchBot() {
-        if isRunning { stopAllBots() } else { startBatSwitchOnlyBot() }
     }
 
     private func beginRun(mode: BotMode) -> UInt64? {
@@ -1373,28 +899,17 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         return false
     }
 
-    private func setHeaderState(_ mode: BotMode) {
-        btnToggleFishing.isEnabled   = (mode == .idle || mode == .fishing)
-        btnToggleTreadmill.isEnabled = (mode == .idle || mode == .treadmill)
-        btnToggleTundra.isEnabled    = (mode == .idle || mode == .tundra)
-        btnToggleBatSwitch.isEnabled = (mode == .idle || mode == .batSwitchOnly)
-
-        setButtonStyle(btnToggleFishing,   title: mode == .fishing       ? "STOP FISH (F6)"   : "FISHING (F6)",     bg: mode == .fishing       ? colRed : colGreen,  fg: .black)
-        setButtonStyle(btnToggleTreadmill, title: mode == .treadmill     ? "STOP TREAD (F8)"  : "TREADMILL (F8)",   bg: mode == .treadmill     ? colRed : colBlue,   fg: .black)
-        setButtonStyle(btnToggleTundra,    title: mode == .tundra        ? "STOP TUNDRA (F9)" : "TUNDRA (F9)",      bg: mode == .tundra        ? colRed : colCyan,   fg: .black)
-        setButtonStyle(btnToggleBatSwitch, title: mode == .batSwitchOnly ? "STOP BATS (F10)"  : "BAT SWITCH (F10)", bg: mode == .batSwitchOnly ? colRed : colPurple, fg: .black)
-    }
-
     private func startFishingBot() {
         syncSettingsFromUI(save: true)
         guard let runId = beginRun(mode: .fishing) else { return }
 
         startTime = Date()
-        setHeaderState(.fishing)
+        setButtonStyle(btnToggleFishing, title: "STOP FISHING (F6)", bg: colRed, fg: .black)
+        btnToggleTreadmill.isEnabled = false
         lblFishCount.stringValue = "Fish Caught: \(fishCaught)"
         lblStatus.stringValue = "STATUS: FISHING RUNNING (Press F6 to Stop)"
         lblStatus.textColor = colGreen
-        log("Fishing Bot STARTED! Focus Roblox within 1.5s...")
+        log("Fishing Bot STARTED! Casting in 1.5s...")
         NSSound.beep()
 
         let t = Thread { [weak self] in self?.fishingLoop(runId: runId) }
@@ -1407,7 +922,8 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         guard let runId = beginRun(mode: .treadmill) else { return }
 
         startTime = Date()
-        setHeaderState(.treadmill)
+        setButtonStyle(btnToggleTreadmill, title: "STOP TREADMILL (F8)", bg: colRed, fg: .black)
+        btnToggleFishing.isEnabled = false
         lblFishCount.stringValue = "Cam Rotates: \(camRotationsDone)"
         lblStatus.stringValue = "STATUS: TREADMILL AFK RUNNING (Press F8 to Stop)"
         lblStatus.textColor = colBlue
@@ -1415,44 +931,6 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         NSSound.beep()
 
         let t = Thread { [weak self] in self?.treadmillLoop(runId: runId) }
-        workerThread = t
-        t.start()
-    }
-
-    private func startTundraBot() {
-        syncSettingsFromUI(save: true)
-        guard let runId = beginRun(mode: .tundra) else { return }
-
-        startTime = Date()
-        setHeaderState(.tundra)
-        lblFishCount.stringValue = "Tundra Cycles: \(tundraCycles)"
-        lblStatus.stringValue = "STATUS: TUNDRA AFK RUNNING (Press F9 to Stop)"
-        lblStatus.textColor = colCyan
-        let s = currentSettings()
-        log("Tundra AFK STARTED! Bats=[\(s.batSlots)], Scan=\(s.tundraScanEnabled ? "ON" : "OFF"), IdleMove=\(s.tundraIdleSec)s. Focus Roblox within 1.5s!")
-        NSSound.beep()
-
-        let t = Thread { [weak self] in self?.tundraLoop(runId: runId) }
-        workerThread = t
-        t.start()
-    }
-
-    private func startBatSwitchOnlyBot() {
-        syncSettingsFromUI(save: true)
-        guard let runId = beginRun(mode: .batSwitchOnly) else { return }
-
-        startTime = Date()
-        setHeaderState(.batSwitchOnly)
-        lblFishCount.stringValue = "Bat Switches: \(manualBatSwitches)"
-        let s = currentSettings()
-        lblStatus.stringValue = s.batOnlyAutoClick ? "STATUS: BAT SWITCH + AUTO-CLICK (F10 Stop)" : "STATUS: BAT SWITCH ON YOUR SWINGS (F10 Stop)"
-        lblStatus.textColor = colPurple
-        lblRadar.stringValue = "Bat Switch Mode: Active (Manual combat — no auto-walk or camera lock)"
-        lblRadar.textColor = colPurple
-        log("Bat Switch Only STARTED! Bats=[\(s.batSlots)]. Switch into Roblox!")
-        NSSound.beep()
-
-        let t = Thread { [weak self] in self?.batSwitchOnlyLoop(runId: runId) }
         workerThread = t
         t.start()
     }
@@ -1468,8 +946,11 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         _runGeneration &+= 1
         stateLock.unlock()
 
-        setHeaderState(.idle)
-        lblStatus.stringValue = "STATUS: STOPPED (F6=Fish | F8=Treadmill | F9=Tundra | F10=Bat Switch)"
+        setButtonStyle(btnToggleFishing, title: "START FISHING (F6)", bg: colGreen, fg: .black)
+        btnToggleFishing.isEnabled = true
+        setButtonStyle(btnToggleTreadmill, title: "TREADMILL AFK (F8)", bg: colBlue, fg: .black)
+        btnToggleTreadmill.isEnabled = true
+        lblStatus.stringValue = "STATUS: STOPPED (F6 = Fishing | F8 = Treadmill)"
         lblStatus.textColor = colYellow
         log("Bot STOPPED.")
         NSSound.beep()
@@ -1494,11 +975,9 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 }
             }
             let pt = CGEvent(source: nil)?.location ?? .zero
-            Self.moveCursorSafely(to: pt)
-            Thread.sleep(forTimeInterval: 0.02)
             for _ in 0..<20 {
                 Self.postLeftMouse(down: true, at: pt)
-                Thread.sleep(forTimeInterval: 0.012)
+                Thread.sleep(forTimeInterval: 0.010)
                 Self.postLeftMouse(down: false, at: pt)
                 Thread.sleep(forTimeInterval: 0.018)
             }
@@ -1509,222 +988,7 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }.start()
     }
 
-    // MARK: - Tundra & Bat Switch Loops
-    private func parseBatKeys(_ text: String) -> [CGKeyCode] {
-        let seps = CharacterSet(charactersIn: ", ;-|")
-        let tokens = text.components(separatedBy: seps).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-        var keys: [CGKeyCode] = []
-        for tok in tokens {
-            if let k = keyCodeOptional(for: tok) {
-                keys.append(k)
-            }
-        }
-        return keys
-    }
-
-    private func batSwitchOnlyLoop(runId: UInt64) {
-        var batIndex = 0
-        var wasLeftDown = false
-        var lastSwitchTime = Date.distantPast
-
-        while isActiveRun(runId) {
-            let settings = currentSettings()
-            let batKeys = parseBatKeys(settings.batSlots)
-            if batKeys.isEmpty {
-                _ = sleepInterruptibly(0.1, runId: runId)
-                continue
-            }
-
-            var ourAppActive = false
-            DispatchQueue.main.syncIfNeeded {
-                ourAppActive = NSApp.isActive
-            }
-
-            if settings.batOnlyAutoClick {
-                if !ourAppActive {
-                    let pt = CGEvent(source: nil)?.location ?? .zero
-                    Self.postLeftMouse(down: true, at: pt)
-                    Thread.sleep(forTimeInterval: 0.022)
-                    Self.postLeftMouse(down: false, at: pt)
-
-                    var swDelay = Double(settings.batSwitchDelayMs) / 1000.0
-                    if settings.randomize { swDelay = max(0.035, swDelay + Double(Int.random(in: -10...15)) / 1000.0) }
-                    guard sleepInterruptibly(swDelay, runId: runId) else { break }
-
-                    let keyToEquip = batKeys[batIndex % batKeys.count]
-                    batIndex = (batIndex + 1) % batKeys.count
-                    Self.pressKey(keyToEquip, holdMs: 35)
-                    manualBatSwitches += 1
-                    updateCountLabel("Bat Switches: \(manualBatSwitches)")
-
-                    let swingGap = max(0.04, Double(settings.batSwingDelayMs - settings.batSwitchDelayMs) / 1000.0)
-                    guard sleepInterruptibly(swingGap, runId: runId) else { break }
-                } else {
-                    guard sleepInterruptibly(0.08, runId: runId) else { break }
-                }
-            } else {
-                let isLeftDown = !ourAppActive && CGEventSource.buttonState(.combinedSessionState, button: .left)
-                let now = Date()
-                let newClickEdge = isLeftDown && !wasLeftDown
-                let repeatThreshold = Double(max(120, settings.batSwingDelayMs + settings.batSwitchDelayMs)) / 1000.0
-                let heldRepeat = isLeftDown && now.timeIntervalSince(lastSwitchTime) >= repeatThreshold
-
-                wasLeftDown = isLeftDown
-
-                if newClickEdge || heldRepeat {
-                    var waitSwap = Double(settings.batSwitchDelayMs) / 1000.0
-                    if settings.randomize { waitSwap = max(0.035, waitSwap + Double(Int.random(in: -10...12)) / 1000.0) }
-                    guard sleepInterruptibly(waitSwap, runId: runId) else { break }
-
-                    let nextBatKey = batKeys[batIndex % batKeys.count]
-                    batIndex = (batIndex + 1) % batKeys.count
-                    Self.pressKey(nextBatKey, holdMs: 35)
-                    lastSwitchTime = Date()
-                    manualBatSwitches += 1
-                    updateCountLabel("Bat Switches: \(manualBatSwitches)")
-                }
-                Thread.sleep(forTimeInterval: 0.01)
-            }
-        }
-    }
-
-    private func executeBatCycle(settings: BotSettings, runId: UInt64, batKeys: [CGKeyCode], batIndex: inout Int) {
-        let bounds = CGDisplayBounds(CGMainDisplayID())
-        let clickPt = CGPoint(x: bounds.midX, y: bounds.height * 0.48)
-        let swings = max(1, settings.batSwingsPerSlot)
-
-        for _ in 0..<swings {
-            guard isActiveRun(runId) else { return }
-            Self.moveCursorSafely(to: clickPt)
-            Thread.sleep(forTimeInterval: 0.015)
-            Self.postLeftMouse(down: true, at: clickPt)
-            Thread.sleep(forTimeInterval: 0.022)
-            Self.postLeftMouse(down: false, at: clickPt)
-
-            var swingDelay = Double(settings.batSwingDelayMs) / 1000.0
-            if settings.randomize { swingDelay = max(0.045, swingDelay + Double(Int.random(in: -20...25)) / 1000.0) }
-            guard sleepInterruptibly(swingDelay, runId: runId) else { return }
-        }
-
-        if settings.batCycleEnabled && !batKeys.isEmpty {
-            let keyToEquip = batKeys[batIndex % batKeys.count]
-            batIndex = (batIndex + 1) % batKeys.count
-            Self.pressKey(keyToEquip, holdMs: 40)
-
-            var swDelay = Double(settings.batSwitchDelayMs) / 1000.0
-            if settings.randomize { swDelay = max(0.035, swDelay + Double(Int.random(in: -12...18)) / 1000.0) }
-            guard sleepInterruptibly(swDelay, runId: runId) else { return }
-        }
-
-        tundraCycles += 1
-        updateCountLabel("Tundra Cycles: \(tundraCycles)")
-    }
-
-    private func performIdleForwardBackStep(settings: BotSettings, runId: UInt64, nextForward: inout Bool) {
-        let vk = nextForward ? UInt16(kVK_ANSI_W) : UInt16(kVK_ANSI_S)
-        let dirName = nextForward ? "FORWARD (W)" : "BACKWARD (S)"
-        nextForward.toggle()
-
-        var holdMs = settings.tundraMoveHoldMs
-        if settings.randomize { holdMs = max(100, holdMs + Int.random(in: -60...80)) }
-
-        log("Idle threshold (\(settings.tundraIdleSec)s) reached -> stepping \(dirName) for \(holdMs)ms...")
-        setStatus("STATUS: TUNDRA - Patrol Step \(dirName)...", color: colYellow)
-        holdKeyInterruptibly(vk, seconds: Double(holdMs) / 1000.0, runId: runId)
-        guard isActiveRun(runId) else { return }
-
-        if settings.tundraJumpEnabled {
-            Self.pressKey(UInt16(kVK_Space), holdMs: 55)
-            guard sleepInterruptibly(0.15, runId: runId) else { return }
-        }
-
-        if settings.tundraScanEnabled {
-            steerCameraHorizontal(totalDeltaPx: Bool.random() ? 95 : -95, runId: runId)
-        }
-    }
-
-    private func tundraLoop(runId: UInt64) {
-        guard sleepInterruptibly(1.5, runId: runId) else { return }
-
-        var batIndex = 0
-        var nextForward = true
-        var lastActiveTime = Date()
-        var lastSearchPan = Date()
-
-        while isActiveRun(runId) {
-            let settings = currentSettings()
-            let batKeys = parseBatKeys(settings.batSlots)
-
-            if settings.tundraScanEnabled {
-                var tx = 0, ty = 0, px = 0
-                let found = radar.scanForCreatureCluster(settings: settings, outX: &tx, outY: &ty, outPx: &px)
-
-                DispatchQueue.main.async {
-                    if found {
-                        self.lblRadar.stringValue = "Creature Radar: LOCKED at (\(tx),\(ty)) [\(px) px]"
-                        self.lblRadar.textColor = self.colGreen
-                    } else {
-                        let left = max(0, settings.tundraIdleSec - Int(Date().timeIntervalSince(lastActiveTime)))
-                        self.lblRadar.stringValue = "Creature Radar: Scanning... (Idle step in \(left)s)"
-                        self.lblRadar.textColor = self.colTeal
-                    }
-                }
-
-                if found {
-                    lastActiveTime = Date()
-                    let bounds = CGDisplayBounds(CGMainDisplayID())
-                    let centerX = Int(bounds.midX)
-                    let dx = tx - centerX
-                    setStatus("STATUS: TUNDRA - Moving to Creature (dx=\(dx), \(px)px)", color: colGreen)
-
-                    if abs(dx) > 75 {
-                        let steerPx = max(-95, min(95, Int(Double(dx) * 0.28)))
-                        steerCameraHorizontal(totalDeltaPx: steerPx, runId: runId)
-                        guard isActiveRun(runId) else { break }
-                    }
-
-                    if px < 65 || ty < Int(bounds.height * 0.42) {
-                        holdKeyInterruptibly(UInt16(kVK_ANSI_W), seconds: 0.32, runId: runId)
-                        guard isActiveRun(runId) else { break }
-                    }
-
-                    executeBatCycle(settings: settings, runId: runId, batKeys: batKeys, batIndex: &batIndex)
-                } else {
-                    let idleElapsed = Date().timeIntervalSince(lastActiveTime)
-                    if settings.tundraPatrolEnabled && idleElapsed >= Double(settings.tundraIdleSec) {
-                        performIdleForwardBackStep(settings: settings, runId: runId, nextForward: &nextForward)
-                        lastActiveTime = Date()
-                        lastSearchPan = Date()
-                        guard isActiveRun(runId) else { break }
-                        executeBatCycle(settings: settings, runId: runId, batKeys: batKeys, batIndex: &batIndex)
-                    } else {
-                        if Date().timeIntervalSince(lastSearchPan) >= 6.0 {
-                            steerCameraHorizontal(totalDeltaPx: 65, runId: runId)
-                            lastSearchPan = Date()
-                        }
-                        guard sleepInterruptibly(0.18, runId: runId) else { break }
-                    }
-                }
-            } else {
-                let left = max(0, settings.tundraIdleSec - Int(Date().timeIntervalSince(lastActiveTime)))
-                setStatus("STATUS: TUNDRA - Bat Switch Active (Move in \(left)s)", color: colCyan)
-                DispatchQueue.main.async {
-                    self.lblRadar.stringValue = "Creature Radar: OFF (Continuous Bat Switch + Idle Move)"
-                    self.lblRadar.textColor = self.fgText
-                }
-
-                executeBatCycle(settings: settings, runId: runId, batKeys: batKeys, batIndex: &batIndex)
-                guard isActiveRun(runId) else { break }
-
-                if settings.tundraPatrolEnabled && Date().timeIntervalSince(lastActiveTime) >= Double(settings.tundraIdleSec) {
-                    performIdleForwardBackStep(settings: settings, runId: runId, nextForward: &nextForward)
-                    lastActiveTime = Date()
-                }
-            }
-        }
-    }
-
-    // MARK: - Treadmill & Fishing Loops
+    // MARK: - Bot Loops
     private func treadmillLoop(runId: UInt64) {
         guard sleepInterruptibly(2.0, runId: runId) else { return }
         if isActiveRun(runId) {
@@ -1761,7 +1025,7 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
             let settings = currentSettings()
 
             var initialRed = 0
-            let initialDetected = radar.scanForStopButton(outRedCount: &initialRed)
+            let initialDetected = radar.scan(outRedCount: &initialRed)
             updateRadarLabel(detected: initialDetected, redCount: initialRed)
             if initialDetected {
                 let defaultPt = CGPoint(x: settings.castX, y: settings.castY)
@@ -1795,7 +1059,7 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 aimY += Double(Int.random(in: -3...3))
             }
             let aimPt = CGPoint(x: aimX, y: aimY)
-            Self.moveCursorSafely(to: aimPt)
+            CGWarpMouseCursorPosition(aimPt)
             guard sleepInterruptibly(0.08, runId: runId) else { break }
 
             var holdMs = Int(settings.castHoldSec * 1000.0)
@@ -1814,11 +1078,11 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
             var biteDetected = false
             while isActiveRun(runId) && Date().timeIntervalSince(waitStart) < settings.timeoutSec {
                 var r = 0
-                let hit1 = radar.scanForStopButton(outRedCount: &r)
+                let hit1 = radar.scan(outRedCount: &r)
                 updateRadarLabel(detected: hit1, redCount: r)
                 if hit1 {
                     guard sleepInterruptibly(0.025, runId: runId) else { break }
-                    let hit2 = radar.scanForStopButton(outRedCount: &r)
+                    let hit2 = radar.scan(outRedCount: &r)
                     updateRadarLabel(detected: hit2, redCount: r)
                     if hit2 {
                         biteDetected = true
@@ -1834,8 +1098,6 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
             } else {
                 log("No bite after timeout. Pulling bobber out of water to reset...")
                 setStatus("STATUS: Resetting Line...", color: colRed)
-                Self.moveCursorSafely(to: aimPt)
-                Thread.sleep(forTimeInterval: 0.02)
                 Self.postLeftMouse(down: true, at: aimPt)
                 Thread.sleep(forTimeInterval: 0.05)
                 Self.postLeftMouse(down: false, at: aimPt)
@@ -1849,21 +1111,20 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         log("Bite confirmed! Turbo clicking while STOP button is active...")
 
         var clicks = 0
-        Self.moveCursorSafely(to: clickPt)
         while isActiveRun(runId) && clicks < settings.maxClicks {
             if clicks >= 4 {
                 var r = 0
-                let hit1 = radar.scanForStopButton(outRedCount: &r)
+                let hit1 = radar.scan(outRedCount: &r)
                 updateRadarLabel(detected: hit1, redCount: r)
                 if !hit1 {
                     guard sleepInterruptibly(0.025, runId: runId) else { break }
-                    let hit2 = radar.scanForStopButton(outRedCount: &r)
+                    let hit2 = radar.scan(outRedCount: &r)
                     updateRadarLabel(detected: hit2, redCount: r)
                     if !hit2 { break }
                 }
             }
             Self.postLeftMouse(down: true, at: clickPt)
-            Thread.sleep(forTimeInterval: 0.012)
+            Thread.sleep(forTimeInterval: 0.010)
             Self.postLeftMouse(down: false, at: clickPt)
             clicks += 1
             guard sleepInterruptibly(Double(settings.clickSpeedMs) / 1000.0, runId: runId) else { break }
@@ -1879,7 +1140,7 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         _ = sleepInterruptibly(settings.postCatchWaitSec, runId: runId)
     }
 
-    // MARK: - Smooth Right-Click Camera Rotate & Steer
+    // MARK: - Smooth Right-Click Camera Rotate
     private func performSmoothCameraRotate(settings: BotSettings, runId: UInt64?) {
         let shouldContinue: () -> Bool = {
             if let id = runId { return self.isActiveRun(id) }
@@ -1898,7 +1159,7 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let startY = bounds.height * 0.38 + Double(Int.random(in: -20...20))
         var curPt = CGPoint(x: startX, y: startY)
 
-        Self.moveCursorSafely(to: curPt)
+        CGWarpMouseCursorPosition(curPt)
         guard pauseStep(0.06) else { return }
 
         var totalPx = settings.camDragPx
@@ -1961,80 +1222,33 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         log("Camera Rotate #\(camRotationsDone) complete (\(abs(Int(stepDx) * steps))pt sweep & return).")
     }
 
-    private func steerCameraHorizontal(totalDeltaPx: Int, runId: UInt64) {
-        guard totalDeltaPx != 0 && isActiveRun(runId) else { return }
-        let bounds = CGDisplayBounds(CGMainDisplayID())
-        var curPt = CGPoint(x: bounds.midX, y: bounds.height * 0.42)
-        Self.moveCursorSafely(to: curPt)
-        guard sleepInterruptibly(0.03, runId: runId) else { return }
-
-        Self.postRightMouse(type: .rightMouseDown, at: curPt, dx: 0, dy: 0)
-        var rightDown = true
-        defer {
-            if rightDown {
-                Self.postRightMouse(type: .rightMouseUp, at: curPt, dx: 0, dy: 0)
-            }
-        }
-        guard sleepInterruptibly(0.03, runId: runId) else { return }
-
-        let steps = 6
-        let stepDx = totalDeltaPx / steps
-        let remDx = totalDeltaPx - (stepDx * steps)
-        for i in 0..<steps {
-            guard isActiveRun(runId) else { break }
-            let d = stepDx + (i == 0 ? remDx : 0)
-            curPt.x += Double(d)
-            Self.postRightMouse(type: .rightMouseDragged, at: curPt, dx: Int64(d), dy: 0)
-            if !sleepInterruptibly(0.014, runId: runId) { break }
-        }
-        Thread.sleep(forTimeInterval: 0.025)
-        Self.postRightMouse(type: .rightMouseUp, at: curPt, dx: 0, dy: 0)
-        rightDown = false
-    }
-
     private func randomCamInterval(_ s: BotSettings) -> Int {
         let maxS = max(s.camMinSec, s.camMaxSec)
         return Int.random(in: s.camMinSec...maxS)
     }
 
-    // MARK: - Low-level CGEvent Helpers (.cgSessionEventTap + zero suppression delay)
-    private static func moveCursorSafely(to pt: CGPoint) {
-        CGWarpMouseCursorPosition(pt)
-        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
-        CGEvent(mouseEventSource: sharedEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?
-            .post(tap: .cgSessionEventTap)
-    }
-
+    // MARK: - Low-level CGEvent Helpers
     private static func postLeftMouse(down: Bool, at pt: CGPoint) {
         let type: CGEventType = down ? .leftMouseDown : .leftMouseUp
-        CGEvent(mouseEventSource: sharedEventSource, mouseType: type, mouseCursorPosition: pt, mouseButton: .left)?
-            .post(tap: .cgSessionEventTap)
+        CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: .left)?
+            .post(tap: .cghidEventTap)
     }
 
     private static func postRightMouse(type: CGEventType, at pt: CGPoint, dx: Int64, dy: Int64) {
-        let ev = CGEvent(mouseEventSource: sharedEventSource, mouseType: type, mouseCursorPosition: pt, mouseButton: .right)
+        let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: .right)
         ev?.setIntegerValueField(.mouseEventDeltaX, value: dx)
         ev?.setIntegerValueField(.mouseEventDeltaY, value: dy)
-        ev?.post(tap: .cgSessionEventTap)
+        ev?.post(tap: .cghidEventTap)
     }
 
     private static func pressKey(_ vk: CGKeyCode, holdMs: Int) {
-        CGEvent(keyboardEventSource: sharedEventSource, virtualKey: vk, keyDown: true)?.post(tap: .cgSessionEventTap)
+        CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: true)?.post(tap: .cghidEventTap)
         Thread.sleep(forTimeInterval: Double(holdMs) / 1000.0)
-        CGEvent(keyboardEventSource: sharedEventSource, virtualKey: vk, keyDown: false)?.post(tap: .cgSessionEventTap)
+        CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: false)?.post(tap: .cghidEventTap)
     }
 
-    private func holdKeyInterruptibly(_ vk: CGKeyCode, seconds: Double, runId: UInt64) {
-        guard isActiveRun(runId) else { return }
-        CGEvent(keyboardEventSource: Self.sharedEventSource, virtualKey: vk, keyDown: true)?.post(tap: .cgSessionEventTap)
-        defer {
-            CGEvent(keyboardEventSource: Self.sharedEventSource, virtualKey: vk, keyDown: false)?.post(tap: .cgSessionEventTap)
-        }
-        _ = sleepInterruptibly(seconds, runId: runId)
-    }
-
-    private func keyCodeOptional(for text: String) -> UInt16? {
-        guard let ch = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().first else { return nil }
+    private func keyCode(for text: String, fallback: UInt16) -> UInt16 {
+        guard let ch = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().first else { return fallback }
         let map: [Character: Int] = [
             "0": kVK_ANSI_0, "1": kVK_ANSI_1, "2": kVK_ANSI_2, "3": kVK_ANSI_3, "4": kVK_ANSI_4,
             "5": kVK_ANSI_5, "6": kVK_ANSI_6, "7": kVK_ANSI_7, "8": kVK_ANSI_8, "9": kVK_ANSI_9,
@@ -2046,11 +1260,7 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
             "Z": kVK_ANSI_Z
         ]
         if let code = map[ch] { return UInt16(code) }
-        return nil
-    }
-
-    private func keyCode(for text: String, fallback: UInt16) -> UInt16 {
-        return keyCodeOptional(for: text) ?? fallback
+        return fallback
     }
 
     // MARK: - Thread-safe UI Updates
@@ -2081,13 +1291,6 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
             storage.append(NSAttributedString(string: line, attributes: attrs))
             self.txtLog.scrollToEndOfDocument(nil)
         }
-    }
-}
-
-private extension DispatchQueue {
-    func syncIfNeeded<T>(_ block: () -> T) -> T {
-        if Thread.isMainThread { return block() }
-        return DispatchQueue.main.sync(execute: block)
     }
 }
 
