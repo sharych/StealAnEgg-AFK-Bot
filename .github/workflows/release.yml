@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (used only for manual trigger, e.g. v5.1.0)'
+        description: 'Release tag (used only for manual trigger, e.g. v6.0.0)'
         required: false
-        default: 'v5.1.0'
+        default: 'v6.0.0'
 
 permissions:
   contents: write
@@ -24,7 +24,7 @@ jobs:
           TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.tag }}
         run: |
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Steal an Egg AFK Bot $TAG" --generate-release-notes
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Steal an Egg AFK Bot $TAG" --generate-notes
           fi
 
   build-windows:
