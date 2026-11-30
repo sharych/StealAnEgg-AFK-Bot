@@ -212,7 +212,7 @@ final class StopButtonRadar {
             gy += 3
         }
 
-        return (true, redCount, greenCount >= 6)
+        return (true, redCount, false)
     }
 }
 
