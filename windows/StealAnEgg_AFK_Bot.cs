@@ -26,11 +26,15 @@ public class MainForm : Form
     [DllImport("user32.dll")]
     private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, int dwExtraInfo);
 
+    [DllImport("user32.dll")]
+    private static extern uint MapVirtualKey(uint uCode, uint uMapType);
+
     private const uint MOUSEEVENTF_MOVE      = 0x0001;
     private const uint MOUSEEVENTF_LEFTDOWN  = 0x0002;
     private const uint MOUSEEVENTF_LEFTUP    = 0x0004;
     private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
     private const uint MOUSEEVENTF_RIGHTUP   = 0x0010;
+    private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
     private const uint KEYEVENTF_KEYUP       = 0x0002;
 
     private const int HOTKEY_ID_F6 = 9001;
@@ -948,18 +952,25 @@ public class MainForm : Form
         });
     }
 
-    // ================= Thread-Safe High-Precision STOP Button Radar =================
+    // ================= Thread-Safe High-Precision STOP Button + Full-Bar Radar =================
     private static bool ScanForStopButtonFast(out int redPixelCount, out int threshold)
+    {
+        bool barFull;
+        return ScanForStopButtonFast(out redPixelCount, out threshold, out barFull);
+    }
+
+    private static bool ScanForStopButtonFast(out int redPixelCount, out int threshold, out bool isBarFull)
     {
         redPixelCount = 0;
         threshold = 40;
+        isBarFull = false;
         lock (radarLock)
         {
             try
             {
                 if (radarBmp == null || radarGraphics == null) return false;
                 Rectangle screen = Screen.PrimaryScreen.Bounds;
-                int minX = (int)(screen.Width * 0.65);
+                int minX = (int)(screen.Width * 0.60);
                 int maxX = (int)(screen.Width * 0.85);
                 int minY = (int)(screen.Height * 0.80);
                 int maxY = (int)(screen.Height * 0.95);
@@ -988,6 +999,10 @@ public class MainForm : Form
                 radarBmp.UnlockBits(data);
 
                 int stride = data.Stride;
+                int stopMinX = width;
+                int stopMinY = height;
+                int stopMaxY = 0;
+
                 for (int y = 0; y < height; y += 3)
                 {
                     int rowIdx = y * stride;
@@ -1001,10 +1016,41 @@ public class MainForm : Form
                         if (r > 220 && g > 85 && g < 145 && b > 75 && b < 140)
                         {
                             redPixelCount++;
+                            if (x < stopMinX) stopMinX = x;
+                            if (y < stopMinY) stopMinY = y;
+                            if (y > stopMaxY) stopMaxY = y;
                         }
                     }
                 }
-                return (redPixelCount >= threshold);
+
+                if (redPixelCount < threshold) return false;
+
+                // Check immediately to the left of the STOP button to detect 100% bar completion
+                // before the fade-out animation ends (prevents stray clicks into water!)
+                int midY = (stopMinY + stopMaxY) / 2;
+                int checkStartX = Math.Max(0, stopMinX - 85);
+                int checkEndX = Math.Max(0, stopMinX - 42);
+                int checkStartY = Math.Max(0, midY - 6);
+                int checkEndY = Math.Min(height - 1, midY + 6);
+                int greenCount = 0;
+
+                for (int y = checkStartY; y <= checkEndY; y += 3)
+                {
+                    int rowIdx = y * stride;
+                    for (int x = checkStartX; x <= checkEndX; x += 3)
+                    {
+                        int idx = rowIdx + (x * 3);
+                        int b = rgbValues[idx];
+                        int g = rgbValues[idx + 1];
+                        int r = rgbValues[idx + 2];
+                        if (g > 205 && r > 110 && r < 205 && b < 115)
+                        {
+                            greenCount++;
+                        }
+                    }
+                }
+                isBarFull = (greenCount >= 6);
+                return true;
             }
             catch
             {
@@ -1065,6 +1111,11 @@ public class MainForm : Form
         lblStatus.Text = "STATUS: FISHING RUNNING (Press F6 to Stop)";
         lblStatus.ForeColor = Color.FromArgb(166, 227, 161);
 
+        BotSettings snap = GetCurrentSettings();
+        if (!snap.Enable2xGlitch && snap.TimeoutSec < 14.0)
+        {
+            Log(string.Format("Notice: 2x Glitch is OFF and Timeout is {0:F2}s (unboosted bites can take 9-14s). Increase Timeout to 16-22s if casts pull out early.", snap.TimeoutSec));
+        }
         Log("Fishing Bot STARTED! Casting in 1.5s...");
         SystemSounds.Asterisk.Play();
 
@@ -1174,7 +1225,7 @@ public class MainForm : Form
     {
         if (!SleepInterruptibly(1500, runId)) return;
 
-        DateTime nextCameraAfk = DateTime.Now.AddSeconds(GetNextCameraIntervalSec(GetCurrentSettings()));
+        DateTime nextAntiAfk = DateTime.Now.AddMinutes(NextRand(3, 5));
 
         while (IsActiveRun(runId))
         {
@@ -1185,23 +1236,26 @@ public class MainForm : Form
                 // 0. If a minigame is ALREADY on screen right now, reel it in first!
                 int initialRed;
                 int threshold;
-                bool initialDetected = ScanForStopButtonFast(out initialRed, out threshold);
+                bool barFull;
+                bool initialDetected = ScanForStopButtonFast(out initialRed, out threshold, out barFull);
                 UpdateRadarLabel(initialDetected, initialRed, false);
-                if (initialDetected)
+                if (initialDetected && !barFull)
                 {
                     ReelInFish(settings, runId);
                     continue;
                 }
 
-                // 1. Smooth Camera Rotate Anti-AFK Check (only while rod is uncast between casts)
-                if (settings.EnableAntiAfk && DateTime.Now >= nextCameraAfk)
+                // 1. Gentle A/D Anti-AFK Check every 3-5 mins (never drags camera during fishing!)
+                if (settings.EnableAntiAfk && DateTime.Now >= nextAntiAfk)
                 {
                     InvokeAction(delegate {
-                        lblStatus.Text = "STATUS: Anti-AFK Smooth Camera Rotate...";
+                        lblStatus.Text = "STATUS: Fishing Anti-AFK Nudge...";
                         lblStatus.ForeColor = Color.FromArgb(137, 220, 235);
                     });
-                    PerformSmoothCameraRotate(settings, runId);
-                    nextCameraAfk = DateTime.Now.AddSeconds(GetNextCameraIntervalSec(settings));
+                    SimulateKeyPress((byte)Keys.A, 90);
+                    if (!SleepInterruptibly(80, runId)) break;
+                    SimulateKeyPress((byte)Keys.D, 90);
+                    nextAntiAfk = DateTime.Now.AddMinutes(NextRand(3, 5));
                     if (!SleepInterruptibly(350, runId)) break;
                 }
 
@@ -1331,18 +1385,23 @@ public class MainForm : Form
 
         while (IsActiveRun(runId) && clicksSent < maxCap)
         {
-            if (clicksSent >= 4)
+            if (clicksSent >= 3)
             {
                 int redCount;
                 int th;
-                bool hit1 = ScanForStopButtonFast(out redCount, out th);
+                bool barFull;
+                bool hit1 = ScanForStopButtonFast(out redCount, out th, out barFull);
                 UpdateRadarLabel(hit1, redCount, false);
+                if (barFull)
+                {
+                    break;
+                }
                 if (!hit1)
                 {
                     if (!SleepInterruptibly(25, runId)) break;
-                    bool hit2 = ScanForStopButtonFast(out redCount, out th);
+                    bool hit2 = ScanForStopButtonFast(out redCount, out th, out barFull);
                     UpdateRadarLabel(hit2, redCount, false);
-                    if (!hit2)
+                    if (!hit2 || barFull)
                     {
                         break;
                     }
@@ -1357,6 +1416,15 @@ public class MainForm : Form
         }
 
         if (!IsActiveRun(runId)) return;
+
+        // Wait cleanly for STOP fade-out animation to clear before starting post-catch wait
+        DateTime fadeWait = DateTime.UtcNow.AddMilliseconds(800);
+        while (IsActiveRun(runId) && DateTime.UtcNow < fadeWait)
+        {
+            int rc, th;
+            if (!ScanForStopButtonFast(out rc, out th)) break;
+            if (!SleepInterruptibly(30, runId)) return;
+        }
 
         fishCaught++;
         InvokeAction(delegate {
@@ -1373,9 +1441,11 @@ public class MainForm : Form
 
     private void SimulateKeyPress(byte vk, int holdMs)
     {
-        keybd_event(vk, 0, 0, 0);
+        byte scan = (byte)MapVirtualKey(vk, 0);
+        uint ext = (vk == (byte)Keys.Left || vk == (byte)Keys.Right || vk == (byte)Keys.Up || vk == (byte)Keys.Down) ? KEYEVENTF_EXTENDEDKEY : 0;
+        keybd_event(vk, scan, ext, 0);
         Thread.Sleep(holdMs);
-        keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
+        keybd_event(vk, scan, ext | KEYEVENTF_KEYUP, 0);
     }
 
     private byte GetVirtualKey(string text, byte fallback)

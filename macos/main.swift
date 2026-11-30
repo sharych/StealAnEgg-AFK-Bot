@@ -65,14 +65,16 @@ final class StopButtonRadar {
         displayLock.unlock()
     }
 
-    func scan(outRedCount: inout Int, outThreshold: inout Int) -> Bool {
+    func scan(outRedCount: inout Int, outThreshold: inout Int, outBarFull: inout Bool) -> Bool {
         outRedCount = 0
         outThreshold = 40
+        outBarFull = false
 
         let semaphore = DispatchSemaphore(value: 0)
         var detected = false
         var count = 0
         var threshold = 40
+        var full = false
 
         Task.detached { [weak self] in
             defer { semaphore.signal() }
@@ -93,7 +95,7 @@ final class StopButtonRadar {
 
                 let w = Double(display.width)
                 let h = Double(display.height)
-                let minX = w * 0.65
+                let minX = w * 0.60
                 let maxX = w * 0.85
                 let minY = h * 0.80
                 let maxY = h * 0.95
@@ -108,12 +110,16 @@ final class StopButtonRadar {
                 config.sourceRect = CGRect(x: minX, y: minY, width: Double(scanW), height: Double(scanH))
                 config.width = scanW
                 config.height = scanH
+                config.scalesToFit = true
                 config.showsCursor = false
                 config.pixelFormat = kCVPixelFormatType_32BGRA
+                config.colorSpaceName = CGColorSpace.sRGB
 
                 let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-                count = Self.countRedStopPixels(in: cgImage)
-                detected = (count >= threshold)
+                let res = Self.inspectStopAndBar(in: cgImage, threshold: threshold)
+                count = res.redCount
+                detected = res.detected
+                full = res.barFull
             } catch {
                 self.setCachedDisplay(nil)
                 detected = false
@@ -123,19 +129,26 @@ final class StopButtonRadar {
         _ = semaphore.wait(timeout: .now() + 1.5)
         outRedCount = count
         outThreshold = threshold
+        outBarFull = full
         return detected
+    }
+
+    func scan(outRedCount: inout Int, outThreshold: inout Int) -> Bool {
+        var barFull = false
+        return scan(outRedCount: &outRedCount, outThreshold: &outThreshold, outBarFull: &barFull)
     }
 
     func scan(outRedCount: inout Int) -> Bool {
         var threshold = 40
-        return scan(outRedCount: &outRedCount, outThreshold: &threshold)
+        var barFull = false
+        return scan(outRedCount: &outRedCount, outThreshold: &threshold, outBarFull: &barFull)
     }
 
-    private static func countRedStopPixels(in image: CGImage) -> Int {
+    private static func inspectStopAndBar(in image: CGImage, threshold: Int) -> (detected: Bool, redCount: Int, barFull: Bool) {
         guard let provider = image.dataProvider,
               let cfData = provider.data,
               let ptr = CFDataGetBytePtr(cfData) else {
-            return 0
+            return (false, 0, false)
         }
 
         let width = image.width
@@ -145,6 +158,10 @@ final class StopButtonRadar {
         let dataLen = CFDataGetLength(cfData)
 
         var redCount = 0
+        var stopMinX = width
+        var stopMinY = height
+        var stopMaxY = 0
+
         var y = 0
         while y < height {
             let rowOffset = y * bytesPerRow
@@ -152,19 +169,50 @@ final class StopButtonRadar {
             while x < width {
                 let idx = rowOffset + x * bytesPerPixel
                 if idx + 2 < dataLen {
-                    // kCVPixelFormatType_32BGRA byte order: B, G, R, A
                     let b = Int(ptr[idx])
                     let g = Int(ptr[idx + 1])
                     let r = Int(ptr[idx + 2])
                     if r > 220 && g > 85 && g < 145 && b > 75 && b < 140 {
                         redCount += 1
+                        if x < stopMinX { stopMinX = x }
+                        if y < stopMinY { stopMinY = y }
+                        if y > stopMaxY { stopMaxY = y }
                     }
                 }
                 x += 3
             }
             y += 3
         }
-        return redCount
+
+        if redCount < threshold { return (false, redCount, false) }
+
+        let midY = (stopMinY + stopMaxY) / 2
+        let checkStartX = max(0, stopMinX - 85)
+        let checkEndX = max(0, stopMinX - 42)
+        let checkStartY = max(0, midY - 6)
+        let checkEndY = min(height - 1, midY + 6)
+        var greenCount = 0
+
+        var gy = checkStartY
+        while gy <= checkEndY {
+            let rowOffset = gy * bytesPerRow
+            var gx = checkStartX
+            while gx <= checkEndX {
+                let idx = rowOffset + gx * bytesPerPixel
+                if idx + 2 < dataLen {
+                    let b = Int(ptr[idx])
+                    let g = Int(ptr[idx + 1])
+                    let r = Int(ptr[idx + 2])
+                    if g > 205 && r > 110 && r < 205 && b < 115 {
+                        greenCount += 1
+                    }
+                }
+                gx += 3
+            }
+            gy += 3
+        }
+
+        return (true, redCount, greenCount >= 6)
     }
 }
 
@@ -1019,24 +1067,28 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     private func fishingLoop(runId: UInt64) {
         guard sleepInterruptibly(1.5, runId: runId) else { return }
-        var nextCamAt = Date().addingTimeInterval(TimeInterval(randomCamInterval(currentSettings())))
+        var nextAntiAfk = Date().addingTimeInterval(TimeInterval(Int.random(in: 3...5) * 60))
 
         while isActiveRun(runId) {
             let settings = currentSettings()
 
             var initialRed = 0
-            let initialDetected = radar.scan(outRedCount: &initialRed)
+            var initialTh = 40
+            var barFull = false
+            let initialDetected = radar.scan(outRedCount: &initialRed, outThreshold: &initialTh, outBarFull: &barFull)
             updateRadarLabel(detected: initialDetected, redCount: initialRed)
-            if initialDetected {
+            if initialDetected && !barFull {
                 let defaultPt = CGPoint(x: settings.castX, y: settings.castY)
                 reelInFish(settings: settings, clickPt: defaultPt, runId: runId)
                 continue
             }
 
-            if settings.enableAntiAfk && Date() >= nextCamAt {
-                setStatus("STATUS: Anti-AFK Smooth Camera Rotate...", color: colTeal)
-                performSmoothCameraRotate(settings: settings, runId: runId)
-                nextCamAt = Date().addingTimeInterval(TimeInterval(randomCamInterval(settings)))
+            if settings.enableAntiAfk && Date() >= nextAntiAfk {
+                setStatus("STATUS: Fishing Anti-AFK Nudge...", color: colTeal)
+                Self.pressKey(UInt16(kVK_ANSI_A), holdMs: 90)
+                guard sleepInterruptibly(0.08, runId: runId) else { break }
+                Self.pressKey(UInt16(kVK_ANSI_D), holdMs: 90)
+                nextAntiAfk = Date().addingTimeInterval(TimeInterval(Int.random(in: 3...5) * 60))
                 guard sleepInterruptibly(0.35, runId: runId) else { break }
             }
             guard isActiveRun(runId) else { break }
@@ -1059,7 +1111,7 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 aimY += Double(Int.random(in: -3...3))
             }
             let aimPt = CGPoint(x: aimX, y: aimY)
-            CGWarpMouseCursorPosition(aimPt)
+            Self.moveCursorSafely(to: aimPt)
             guard sleepInterruptibly(0.08, runId: runId) else { break }
 
             var holdMs = Int(settings.castHoldSec * 1000.0)
@@ -1111,26 +1163,37 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         log("Bite confirmed! Turbo clicking while STOP button is active...")
 
         var clicks = 0
+        Self.moveCursorSafely(to: clickPt)
         while isActiveRun(runId) && clicks < settings.maxClicks {
-            if clicks >= 4 {
+            if clicks >= 3 {
                 var r = 0
-                let hit1 = radar.scan(outRedCount: &r)
+                var th = 40
+                var barFull = false
+                let hit1 = radar.scan(outRedCount: &r, outThreshold: &th, outBarFull: &barFull)
                 updateRadarLabel(detected: hit1, redCount: r)
+                if barFull { break }
                 if !hit1 {
                     guard sleepInterruptibly(0.025, runId: runId) else { break }
-                    let hit2 = radar.scan(outRedCount: &r)
+                    let hit2 = radar.scan(outRedCount: &r, outThreshold: &th, outBarFull: &barFull)
                     updateRadarLabel(detected: hit2, redCount: r)
-                    if !hit2 { break }
+                    if !hit2 || barFull { break }
                 }
             }
             Self.postLeftMouse(down: true, at: clickPt)
-            Thread.sleep(forTimeInterval: 0.010)
+            Thread.sleep(forTimeInterval: 0.012)
             Self.postLeftMouse(down: false, at: clickPt)
             clicks += 1
             guard sleepInterruptibly(Double(settings.clickSpeedMs) / 1000.0, runId: runId) else { break }
         }
 
         guard isActiveRun(runId) else { return }
+
+        let fadeDeadline = Date().addingTimeInterval(0.8)
+        while isActiveRun(runId) && Date() < fadeDeadline {
+            var r = 0
+            if !radar.scan(outRedCount: &r) { break }
+            guard sleepInterruptibly(0.03, runId: runId) else { return }
+        }
 
         fishCaught += 1
         updateCountLabel("Fish Caught: \(fishCaught)")
@@ -1159,7 +1222,7 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let startY = bounds.height * 0.38 + Double(Int.random(in: -20...20))
         var curPt = CGPoint(x: startX, y: startY)
 
-        CGWarpMouseCursorPosition(curPt)
+        Self.moveCursorSafely(to: curPt)
         guard pauseStep(0.06) else { return }
 
         var totalPx = settings.camDragPx
@@ -1227,24 +1290,37 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         return Int.random(in: s.camMinSec...maxS)
     }
 
-    // MARK: - Low-level CGEvent Helpers
+    // MARK: - Low-level CGEvent Helpers (.cgSessionEventTap + zero suppression delay)
+    private static let sharedEventSource: CGEventSource? = {
+        let src = CGEventSource(stateID: .hidSystemState)
+        src?.localEventsSuppressionInterval = 0.0
+        return src
+    }()
+
+    private static func moveCursorSafely(to pt: CGPoint) {
+        CGWarpMouseCursorPosition(pt)
+        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+        CGEvent(mouseEventSource: sharedEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?
+            .post(tap: .cgSessionEventTap)
+    }
+
     private static func postLeftMouse(down: Bool, at pt: CGPoint) {
         let type: CGEventType = down ? .leftMouseDown : .leftMouseUp
-        CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: .left)?
-            .post(tap: .cghidEventTap)
+        CGEvent(mouseEventSource: sharedEventSource, mouseType: type, mouseCursorPosition: pt, mouseButton: .left)?
+            .post(tap: .cgSessionEventTap)
     }
 
     private static func postRightMouse(type: CGEventType, at pt: CGPoint, dx: Int64, dy: Int64) {
-        let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: .right)
+        let ev = CGEvent(mouseEventSource: sharedEventSource, mouseType: type, mouseCursorPosition: pt, mouseButton: .right)
         ev?.setIntegerValueField(.mouseEventDeltaX, value: dx)
         ev?.setIntegerValueField(.mouseEventDeltaY, value: dy)
-        ev?.post(tap: .cghidEventTap)
+        ev?.post(tap: .cgSessionEventTap)
     }
 
     private static func pressKey(_ vk: CGKeyCode, holdMs: Int) {
-        CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: true)?.post(tap: .cghidEventTap)
+        CGEvent(keyboardEventSource: sharedEventSource, virtualKey: vk, keyDown: true)?.post(tap: .cgSessionEventTap)
         Thread.sleep(forTimeInterval: Double(holdMs) / 1000.0)
-        CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: false)?.post(tap: .cghidEventTap)
+        CGEvent(keyboardEventSource: sharedEventSource, virtualKey: vk, keyDown: false)?.post(tap: .cgSessionEventTap)
     }
 
     private func keyCode(for text: String, fallback: UInt16) -> UInt16 {
