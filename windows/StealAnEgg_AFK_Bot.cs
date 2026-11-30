@@ -1,12 +1,19 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.Media;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
+
+[assembly: AssemblyTitle("Steal an Egg - Smart AFK Fishing, Treadmill & Tundra Bot")]
+[assembly: AssemblyProduct("StealAnEgg AFK Bot")]
+[assembly: AssemblyVersion("6.0.0.0")]
+[assembly: AssemblyFileVersion("6.0.0.0")]
 
 public class MainForm : Form
 {
@@ -26,26 +33,43 @@ public class MainForm : Form
     [DllImport("user32.dll")]
     private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, int dwExtraInfo);
 
+    [DllImport("user32.dll")]
+    private static extern uint MapVirtualKey(uint uCode, uint uMapType);
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    private const int  VK_LBUTTON            = 0x01;
     private const uint MOUSEEVENTF_MOVE      = 0x0001;
     private const uint MOUSEEVENTF_LEFTDOWN  = 0x0002;
     private const uint MOUSEEVENTF_LEFTUP    = 0x0004;
     private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
     private const uint MOUSEEVENTF_RIGHTUP   = 0x0010;
+    private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
     private const uint KEYEVENTF_KEYUP       = 0x0002;
 
-    private const int HOTKEY_ID_F6 = 9001;
-    private const int HOTKEY_ID_F7 = 9002;
-    private const int HOTKEY_ID_F8 = 9003;
+    private const int HOTKEY_ID_F6  = 9001;
+    private const int HOTKEY_ID_F7  = 9002;
+    private const int HOTKEY_ID_F8  = 9003;
+    private const int HOTKEY_ID_F9  = 9004;
+    private const int HOTKEY_ID_F10 = 9005;
     private const int WM_HOTKEY = 0x0312;
-    private const uint VK_F6 = 0x75;
-    private const uint VK_F7 = 0x76;
-    private const uint VK_F8 = 0x77;
+    private const uint VK_F6  = 0x75;
+    private const uint VK_F7  = 0x76;
+    private const uint VK_F8  = 0x77;
+    private const uint VK_F9  = 0x78;
+    private const uint VK_F10 = 0x79;
 
     private enum BotMode
     {
         Idle,
         Fishing,
-        Treadmill
+        Treadmill,
+        Tundra,
+        BatSwitchOnly
     }
 
     private struct BotSettings
@@ -66,18 +90,38 @@ public class MainForm : Form
         public int CamMaxSec;
         public int CamDragPx;
         public bool CamArrowAssist;
+
+        // Tundra & Bat Switch Settings
+        public bool TundraScanEnabled;
+        public int TundraScanMode; // 0 = Auto (HP Red + Vibrant), 1 = HP Red Only, 2 = Custom Color
+        public int TundraCustomR;
+        public int TundraCustomG;
+        public int TundraCustomB;
+        public int TundraColorTol;
+        public bool BatCycleEnabled;
+        public string BatSlots;
+        public int BatSwingsPerSlot;
+        public int BatSwingDelayMs;
+        public int BatSwitchDelayMs;
+        public bool BatOnlyAutoClick;
+        public bool TundraPatrolEnabled;
+        public int TundraIdleSec;
+        public int TundraMoveHoldMs;
+        public bool TundraJumpEnabled;
     }
 
     // ================= GUI Controls =================
     private Button btnToggleFishing;
     private Button btnToggleTreadmill;
+    private Button btnToggleTundra;
+    private Button btnToggleBatSwitch;
     private Label lblStatus;
     private Label lblFishCount;
     private Label lblElapsedTime;
     private Label lblRadar;
     private TextBox txtLog;
 
-    // Tuning Controls
+    // Tab 1 & 2 Controls
     private NumericUpDown numCastX;
     private NumericUpDown numCastY;
     private NumericUpDown numCastHold;
@@ -93,15 +137,38 @@ public class MainForm : Form
 
     private NumericUpDown numClicksCount;
     private NumericUpDown numClickSpeedMs;
+
+    // Tab 3 Controls
     private CheckBox chkRandomize;
     private CheckBox chkAntiAfk;
-
-    // Treadmill & Camera Controls
     private NumericUpDown numCamMinSec;
     private NumericUpDown numCamMaxSec;
     private NumericUpDown numCamDragPx;
     private CheckBox chkCamArrowAssist;
     private Button btnTestCamRotate;
+
+    // Tab 4: Tundra & Bat Switch Controls
+    private CheckBox chkTundraScan;
+    private ComboBox cmbTundraScanMode;
+    private Button btnPickCreatureColor;
+    private Panel pnlColorSwatch;
+    private Label lblPickedColor;
+    private NumericUpDown numTundraColorTol;
+    private Button btnTestCreatureScan;
+    private CheckBox chkBatCycle;
+    private TextBox txtBatSlots;
+    private CheckBox chkBatOnlyAutoClick;
+    private NumericUpDown numBatSwings;
+    private NumericUpDown numBatSwingMs;
+    private NumericUpDown numBatSwitchMs;
+    private CheckBox chkTundraPatrol;
+    private NumericUpDown numTundraIdleSec;
+    private NumericUpDown numTundraMoveMs;
+    private CheckBox chkTundraJump;
+
+    private int customColorR = 220;
+    private int customColorG = 55;
+    private int customColorB = 55;
 
     // ================= Thread-Safe State =================
     private readonly object stateLock = new object();
@@ -109,6 +176,7 @@ public class MainForm : Form
     private long _runGeneration = 0;
     private BotMode _activeMode = BotMode.Idle;
     private bool _isTestClicking = false;
+    private IntPtr mainFormHandle = IntPtr.Zero;
 
     private readonly object settingsLock = new object();
     private BotSettings cachedSettings;
@@ -124,15 +192,22 @@ public class MainForm : Form
     private System.Windows.Forms.Timer radarTimer;
     private int fishCaught = 0;
     private int camRotationsDone = 0;
+    private int tundraCycles = 0;
+    private int manualBatSwitches = 0;
 
-    // Thread-safe lock for screen capture
+    // Thread-safe locks for screen captures
     private static readonly object radarLock = new object();
     private static Bitmap radarBmp = new Bitmap(400, 180, PixelFormat.Format24bppRgb);
     private static Graphics radarGraphics = Graphics.FromImage(radarBmp);
 
+    private static readonly object tundraLock = new object();
+    private static Bitmap tundraBmp = new Bitmap(640, 360, PixelFormat.Format24bppRgb);
+    private static Graphics tundraGraphics = Graphics.FromImage(tundraBmp);
+
     public MainForm()
     {
         InitializeComponents();
+        mainFormHandle = this.Handle;
         LoadSettingsFromDisk();
         HookSettingsEvents();
         SyncSettingsFromUI(false);
@@ -141,8 +216,8 @@ public class MainForm : Form
 
     private void InitializeComponents()
     {
-        this.Text = "Steal an Egg - Smart AFK Fishing & Treadmill Bot (v5.1)";
-        this.Size = new Size(680, 760);
+        this.Text = "Steal an Egg - Smart AFK Bot (v6.0: Fishing + Treadmill + Tundra + Bat Switch)";
+        this.Size = new Size(720, 765);
         this.StartPosition = FormStartPosition.CenterScreen;
         this.FormBorderStyle = FormBorderStyle.FixedDialog;
         this.MaximizeBox = false;
@@ -158,52 +233,78 @@ public class MainForm : Form
         this.Controls.Add(pnlHeader);
 
         lblStatus = new Label();
-        lblStatus.Text = "STATUS: IDLE (F6 = Fishing Bot | F8 = Treadmill Speed AFK)";
-        lblStatus.Font = new Font("Segoe UI", 11.5f, FontStyle.Bold);
+        lblStatus.Text = "STATUS: IDLE (F6=Fish | F8=Treadmill | F9=Tundra | F10=Bat Switch)";
+        lblStatus.Font = new Font("Segoe UI", 11f, FontStyle.Bold);
         lblStatus.ForeColor = Color.FromArgb(249, 226, 175);
         lblStatus.Location = new Point(20, 12);
         lblStatus.AutoSize = true;
         pnlHeader.Controls.Add(lblStatus);
 
         btnToggleFishing = new Button();
-        btnToggleFishing.Text = "START FISHING (F6)";
-        btnToggleFishing.Font = new Font("Segoe UI", 10.5f, FontStyle.Bold);
+        btnToggleFishing.Text = "FISHING (F6)";
+        btnToggleFishing.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
         btnToggleFishing.BackColor = Color.FromArgb(166, 227, 161);
         btnToggleFishing.ForeColor = Color.FromArgb(17, 17, 27);
         btnToggleFishing.FlatStyle = FlatStyle.Flat;
         btnToggleFishing.FlatAppearance.BorderSize = 0;
         btnToggleFishing.Location = new Point(20, 45);
-        btnToggleFishing.Size = new Size(195, 46);
+        btnToggleFishing.Size = new Size(122, 46);
         btnToggleFishing.Cursor = Cursors.Hand;
         btnToggleFishing.Click += delegate { ToggleFishingBot(); };
         pnlHeader.Controls.Add(btnToggleFishing);
 
         btnToggleTreadmill = new Button();
-        btnToggleTreadmill.Text = "TREADMILL AFK (F8)";
-        btnToggleTreadmill.Font = new Font("Segoe UI", 10.5f, FontStyle.Bold);
+        btnToggleTreadmill.Text = "TREADMILL (F8)";
+        btnToggleTreadmill.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
         btnToggleTreadmill.BackColor = Color.FromArgb(137, 180, 250);
         btnToggleTreadmill.ForeColor = Color.FromArgb(17, 17, 27);
         btnToggleTreadmill.FlatStyle = FlatStyle.Flat;
         btnToggleTreadmill.FlatAppearance.BorderSize = 0;
-        btnToggleTreadmill.Location = new Point(225, 45);
-        btnToggleTreadmill.Size = new Size(200, 46);
+        btnToggleTreadmill.Location = new Point(149, 45);
+        btnToggleTreadmill.Size = new Size(132, 46);
         btnToggleTreadmill.Cursor = Cursors.Hand;
         btnToggleTreadmill.Click += delegate { ToggleTreadmillBot(); };
         pnlHeader.Controls.Add(btnToggleTreadmill);
 
+        btnToggleTundra = new Button();
+        btnToggleTundra.Text = "TUNDRA (F9)";
+        btnToggleTundra.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+        btnToggleTundra.BackColor = Color.FromArgb(137, 220, 235);
+        btnToggleTundra.ForeColor = Color.FromArgb(17, 17, 27);
+        btnToggleTundra.FlatStyle = FlatStyle.Flat;
+        btnToggleTundra.FlatAppearance.BorderSize = 0;
+        btnToggleTundra.Location = new Point(288, 45);
+        btnToggleTundra.Size = new Size(122, 46);
+        btnToggleTundra.Cursor = Cursors.Hand;
+        btnToggleTundra.Click += delegate { ToggleTundraBot(); };
+        pnlHeader.Controls.Add(btnToggleTundra);
+
+        btnToggleBatSwitch = new Button();
+        btnToggleBatSwitch.Text = "BAT SWITCH (F10)";
+        btnToggleBatSwitch.Font = new Font("Segoe UI", 9.25f, FontStyle.Bold);
+        btnToggleBatSwitch.BackColor = Color.FromArgb(203, 166, 247);
+        btnToggleBatSwitch.ForeColor = Color.FromArgb(17, 17, 27);
+        btnToggleBatSwitch.FlatStyle = FlatStyle.Flat;
+        btnToggleBatSwitch.FlatAppearance.BorderSize = 0;
+        btnToggleBatSwitch.Location = new Point(417, 45);
+        btnToggleBatSwitch.Size = new Size(138, 46);
+        btnToggleBatSwitch.Cursor = Cursors.Hand;
+        btnToggleBatSwitch.Click += delegate { ToggleBatSwitchBot(); };
+        pnlHeader.Controls.Add(btnToggleBatSwitch);
+
         lblFishCount = new Label();
         lblFishCount.Text = "Fish Caught: 0";
-        lblFishCount.Font = new Font("Segoe UI", 11f, FontStyle.Bold);
+        lblFishCount.Font = new Font("Segoe UI", 10.5f, FontStyle.Bold);
         lblFishCount.ForeColor = Color.FromArgb(137, 220, 235);
-        lblFishCount.Location = new Point(445, 45);
+        lblFishCount.Location = new Point(566, 45);
         lblFishCount.AutoSize = true;
         pnlHeader.Controls.Add(lblFishCount);
 
         lblElapsedTime = new Label();
-        lblElapsedTime.Text = "Elapsed Time: 00:00:00";
-        lblElapsedTime.Font = new Font("Segoe UI", 9.5f);
+        lblElapsedTime.Text = "Elapsed: 00:00:00";
+        lblElapsedTime.Font = new Font("Segoe UI", 9.25f);
         lblElapsedTime.ForeColor = Color.FromArgb(166, 173, 200);
-        lblElapsedTime.Location = new Point(445, 71);
+        lblElapsedTime.Location = new Point(566, 71);
         lblElapsedTime.AutoSize = true;
         pnlHeader.Controls.Add(lblElapsedTime);
 
@@ -218,20 +319,24 @@ public class MainForm : Form
         // Tab Control for Settings
         TabControl tabControl = new TabControl();
         tabControl.Location = new Point(15, 145);
-        tabControl.Size = new Size(635, 365);
+        tabControl.Size = new Size(675, 370);
         this.Controls.Add(tabControl);
 
-        TabPage tabDetection = new TabPage("1. Bite Detection & Reeling");
+        TabPage tabDetection = new TabPage("1. Fishing Radar");
         tabDetection.BackColor = Color.FromArgb(30, 30, 46);
         tabControl.TabPages.Add(tabDetection);
 
-        TabPage tabCasting = new TabPage("2. Casting Settings");
+        TabPage tabCasting = new TabPage("2. Casting");
         tabCasting.BackColor = Color.FromArgb(30, 30, 46);
         tabControl.TabPages.Add(tabCasting);
 
-        TabPage tabTreadmill = new TabPage("3. Treadmill & Camera Anti-AFK");
+        TabPage tabTreadmill = new TabPage("3. Treadmill Anti-AFK");
         tabTreadmill.BackColor = Color.FromArgb(30, 30, 46);
         tabControl.TabPages.Add(tabTreadmill);
+
+        TabPage tabTundra = new TabPage("4. Tundra & Bat Switch");
+        tabTundra.BackColor = Color.FromArgb(30, 30, 46);
+        tabControl.TabPages.Add(tabTundra);
 
         // --- TAB 1: DETECTION & REELING SPEED ---
         int y = 20;
@@ -279,10 +384,10 @@ public class MainForm : Form
 
         y += 48;
         Label lblSyncNote = new Label();
-        lblSyncNote.Text = "v5.1 Preset Defaults Locked In (Auto-Saved):\n- Timeout: 9.00s | Max Clicks: 48 | Click Speed: 30ms | Post-Catch: 2.50s | 2x Glitch: ON (9 & 3)\n- Press F6 for AFK Fishing, or stand on Treadmill and press F8 for Treadmill Camera Anti-AFK!";
+        lblSyncNote.Text = "v6.0 Hotkeys & Auto-Saved Settings:\n- F6 = Fishing | F8 = Treadmill | F9 = Tundra Auto AFK | F10 = Bat Switch Only (Manual Fight)\n- All settings auto-save to AppData and reload automatically when you reopen the app.";
         lblSyncNote.ForeColor = Color.FromArgb(166, 227, 161);
         lblSyncNote.Location = new Point(20, y);
-        lblSyncNote.Size = new Size(585, 65);
+        lblSyncNote.Size = new Size(630, 65);
         tabDetection.Controls.Add(lblSyncNote);
 
         // --- TAB 2: CASTING ---
@@ -392,22 +497,141 @@ public class MainForm : Form
 
         y += 44;
         Label lblTreadmillNote = new Label();
-        lblTreadmillNote.Text = "How to use Treadmill Speed AFK (F8):\n1. Stand on your treadmill in Roblox so your character is running.\n2. Press F8 (or click 'TREADMILL AFK'). Every random 45-110s, the bot holds Right-Click, smoothly rotates the camera left/right, and returns to center without touching WASD so you NEVER step off!";
+        lblTreadmillNote.Text = "How to use Treadmill Speed AFK (F8):\n1. Stand on your treadmill in Roblox so your character is running.\n2. Press F8 (or click 'TREADMILL (F8)'). Every random 45-110s, the bot holds Right-Click, smoothly rotates the camera left/right, and returns to center without touching WASD so you NEVER step off!";
         lblTreadmillNote.ForeColor = Color.FromArgb(148, 226, 213);
         lblTreadmillNote.Location = new Point(20, y);
-        lblTreadmillNote.Size = new Size(590, 70);
+        lblTreadmillNote.Size = new Size(630, 70);
         tabTreadmill.Controls.Add(lblTreadmillNote);
+
+        // --- TAB 4: TUNDRA & BAT SWITCH ---
+        y = 14;
+        chkTundraScan = new CheckBox();
+        chkTundraScan.Text = "Enable Screen Scan to Find, Steer & Walk Toward Creatures (F9 Tundra Mode)";
+        chkTundraScan.Checked = true;
+        chkTundraScan.Location = new Point(20, y);
+        chkTundraScan.AutoSize = true;
+        tabTundra.Controls.Add(chkTundraScan);
+
+        y += 30;
+        AddLabel(tabTundra, "Scan Mode:", 20, y + 3);
+        cmbTundraScanMode = new ComboBox();
+        cmbTundraScanMode.DropDownStyle = ComboBoxStyle.DropDownList;
+        cmbTundraScanMode.Location = new Point(105, y);
+        cmbTundraScanMode.Size = new Size(225, 24);
+        cmbTundraScanMode.BackColor = Color.FromArgb(49, 50, 68);
+        cmbTundraScanMode.ForeColor = Color.White;
+        cmbTundraScanMode.Items.Add("Auto (HP Red + Vibrant Mob)");
+        cmbTundraScanMode.Items.Add("Health Bar Red Only");
+        cmbTundraScanMode.Items.Add("Custom Color (Eyedropper)");
+        cmbTundraScanMode.SelectedIndex = 0;
+        tabTundra.Controls.Add(cmbTundraScanMode);
+
+        btnPickCreatureColor = new Button();
+        btnPickCreatureColor.Text = "Pick Color (3s)";
+        btnPickCreatureColor.Location = new Point(340, y - 1);
+        btnPickCreatureColor.Size = new Size(122, 26);
+        btnPickCreatureColor.BackColor = Color.FromArgb(49, 50, 68);
+        btnPickCreatureColor.ForeColor = Color.White;
+        btnPickCreatureColor.FlatStyle = FlatStyle.Flat;
+        btnPickCreatureColor.Click += delegate { PickCreatureColor(); };
+        tabTundra.Controls.Add(btnPickCreatureColor);
+
+        pnlColorSwatch = new Panel();
+        pnlColorSwatch.Location = new Point(470, y);
+        pnlColorSwatch.Size = new Size(24, 24);
+        pnlColorSwatch.BorderStyle = BorderStyle.FixedSingle;
+        pnlColorSwatch.BackColor = Color.FromArgb(customColorR, customColorG, customColorB);
+        tabTundra.Controls.Add(pnlColorSwatch);
+
+        lblPickedColor = new Label();
+        lblPickedColor.Location = new Point(500, y + 4);
+        lblPickedColor.AutoSize = true;
+        lblPickedColor.Text = string.Format("({0},{1},{2})", customColorR, customColorG, customColorB);
+        tabTundra.Controls.Add(lblPickedColor);
+
+        y += 34;
+        AddLabel(tabTundra, "Color Tolerance:", 20, y + 3);
+        numTundraColorTol = CreateNum(tabTundra, 135, y, 10, 120, 40);
+
+        btnTestCreatureScan = new Button();
+        btnTestCreatureScan.Text = "Test Creature Scan Now";
+        btnTestCreatureScan.Location = new Point(235, y - 1);
+        btnTestCreatureScan.Size = new Size(205, 26);
+        btnTestCreatureScan.BackColor = Color.FromArgb(137, 220, 235);
+        btnTestCreatureScan.ForeColor = Color.FromArgb(17, 17, 27);
+        btnTestCreatureScan.FlatStyle = FlatStyle.Flat;
+        btnTestCreatureScan.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
+        btnTestCreatureScan.Click += delegate { TestCreatureScanNow(); };
+        tabTundra.Controls.Add(btnTestCreatureScan);
+
+        y += 36;
+        chkBatCycle = new CheckBox();
+        chkBatCycle.Text = "Switch Bat Slots on Swing:";
+        chkBatCycle.Checked = true;
+        chkBatCycle.Location = new Point(20, y + 2);
+        chkBatCycle.AutoSize = true;
+        tabTundra.Controls.Add(chkBatCycle);
+
+        txtBatSlots = new TextBox();
+        txtBatSlots.Text = "1,3,4,5";
+        txtBatSlots.Location = new Point(205, y);
+        txtBatSlots.Size = new Size(125, 24);
+        tabTundra.Controls.Add(txtBatSlots);
+
+        chkBatOnlyAutoClick = new CheckBox();
+        chkBatOnlyAutoClick.Text = "Auto-Click in F10 Bat-Only Mode (OFF = triggers on your clicks)";
+        chkBatOnlyAutoClick.Checked = false;
+        chkBatOnlyAutoClick.Location = new Point(340, y + 2);
+        chkBatOnlyAutoClick.AutoSize = true;
+        tabTundra.Controls.Add(chkBatOnlyAutoClick);
+
+        y += 34;
+        AddLabel(tabTundra, "Swings / Bat:", 20, y + 3);
+        numBatSwings = CreateNum(tabTundra, 110, y, 1, 20, 1);
+        AddLabel(tabTundra, "Swing ms:", 200, y + 3);
+        numBatSwingMs = CreateNum(tabTundra, 272, y, 50, 2000, 160);
+        AddLabel(tabTundra, "Switch delay ms:", 365, y + 3);
+        numBatSwitchMs = CreateNum(tabTundra, 475, y, 35, 1000, 85);
+
+        y += 36;
+        chkTundraPatrol = new CheckBox();
+        chkTundraPatrol.Text = "Move Forward/Back (W/S) if Idle For:";
+        chkTundraPatrol.Checked = true;
+        chkTundraPatrol.Location = new Point(20, y + 2);
+        chkTundraPatrol.AutoSize = true;
+        tabTundra.Controls.Add(chkTundraPatrol);
+
+        numTundraIdleSec = CreateNum(tabTundra, 272, y, 5, 180, 30);
+        AddLabel(tabTundra, "sec", 352, y + 3);
+        AddLabel(tabTundra, "Move ms:", 395, y + 3);
+        numTundraMoveMs = CreateNum(tabTundra, 465, y, 100, 2500, 450);
+
+        y += 34;
+        chkTundraJump = new CheckBox();
+        chkTundraJump.Text = "Occasional Jump (Space) during 30s idle forward/backward patrol";
+        chkTundraJump.Checked = false;
+        chkTundraJump.Location = new Point(20, y);
+        chkTundraJump.AutoSize = true;
+        tabTundra.Controls.Add(chkTundraJump);
+
+        y += 30;
+        Label lblTundraNote = new Label();
+        lblTundraNote.Text = "TUNDRA (F9): Auto-scans creatures, walks to them, switches bats (1,3,4,5...) on each swing, and steps W/S if idle 30s.\nBAT SWITCH (F10): Manual PvP/fight assist! You move & Left-Click freely — every click auto-switches to your next bat!";
+        lblTundraNote.ForeColor = Color.FromArgb(148, 226, 213);
+        lblTundraNote.Location = new Point(20, y);
+        lblTundraNote.Size = new Size(635, 58);
+        tabTundra.Controls.Add(lblTundraNote);
 
         // Event Log
         Label lblLogTitle = new Label();
         lblLogTitle.Text = "Activity Log:";
-        lblLogTitle.Location = new Point(15, 520);
+        lblLogTitle.Location = new Point(15, 525);
         lblLogTitle.AutoSize = true;
         this.Controls.Add(lblLogTitle);
 
         Button btnClearLog = new Button();
         btnClearLog.Text = "Clear Log";
-        btnClearLog.Location = new Point(565, 517);
+        btnClearLog.Location = new Point(605, 522);
         btnClearLog.Size = new Size(85, 24);
         btnClearLog.BackColor = Color.FromArgb(49, 50, 68);
         btnClearLog.ForeColor = Color.White;
@@ -419,8 +643,8 @@ public class MainForm : Form
         txtLog.Multiline = true;
         txtLog.ScrollBars = ScrollBars.Vertical;
         txtLog.ReadOnly = true;
-        txtLog.Location = new Point(15, 545);
-        txtLog.Size = new Size(635, 160);
+        txtLog.Location = new Point(15, 550);
+        txtLog.Size = new Size(675, 160);
         txtLog.BackColor = Color.FromArgb(17, 17, 27);
         txtLog.ForeColor = Color.FromArgb(166, 227, 161);
         txtLog.Font = new Font("Consolas", 8.75f);
@@ -432,7 +656,7 @@ public class MainForm : Form
         uiTimer.Tick += delegate {
             if (IsBotRunning()) {
                 TimeSpan elapsed = DateTime.Now - startTime;
-                lblElapsedTime.Text = string.Format("Elapsed Time: {0:D2}:{1:D2}:{2:D2}",
+                lblElapsedTime.Text = string.Format("Elapsed: {0:D2}:{1:D2}:{2:D2}",
                     (int)elapsed.TotalHours, elapsed.Minutes, elapsed.Seconds);
             }
         };
@@ -442,7 +666,8 @@ public class MainForm : Form
         radarTimer = new System.Windows.Forms.Timer();
         radarTimer.Interval = 250;
         radarTimer.Tick += delegate {
-            if (GetActiveMode() == BotMode.Fishing) return;
+            BotMode mode = GetActiveMode();
+            if (mode == BotMode.Fishing || mode == BotMode.Tundra || mode == BotMode.BatSwitchOnly) return;
             int redCount = 0;
             int threshold = 40;
             bool isBite = ScanForStopButtonFast(out redCount, out threshold);
@@ -450,7 +675,7 @@ public class MainForm : Form
         };
         radarTimer.Start();
 
-        Log("Bot v5.1 ready! Press F6 for Fishing Bot (with your saved settings), or F8 for Treadmill Camera AFK.");
+        Log("Bot v6.0 ready! F6=Fishing | F8=Treadmill | F9=Tundra AFK | F10=Bat Switch Only (Manual Fight).");
     }
 
     private void AddLabel(Control parent, string text, int x, int y)
@@ -512,6 +737,62 @@ public class MainForm : Form
         cdTimer.Start();
     }
 
+    private void PickCreatureColor()
+    {
+        Log("Hover mouse directly over a Tundra creature in Roblox! Sampling color in 3 seconds...");
+        System.Windows.Forms.Timer cdTimer = new System.Windows.Forms.Timer();
+        cdTimer.Interval = 3000;
+        cdTimer.Tick += delegate {
+            cdTimer.Stop();
+            cdTimer.Dispose();
+            Point cur = Cursor.Position;
+            try
+            {
+                using (Bitmap bmp = new Bitmap(5, 5, PixelFormat.Format24bppRgb))
+                {
+                    using (Graphics g = Graphics.FromImage(bmp))
+                    {
+                        g.CopyFromScreen(cur.X - 2, cur.Y - 2, 0, 0, new Size(5, 5), CopyPixelOperation.SourceCopy);
+                    }
+                    int sumR = 0, sumG = 0, sumB = 0;
+                    for (int py = 0; py < 5; py++)
+                    {
+                        for (int px = 0; px < 5; px++)
+                        {
+                            Color c = bmp.GetPixel(px, py);
+                            sumR += c.R;
+                            sumG += c.G;
+                            sumB += c.B;
+                        }
+                    }
+                    customColorR = sumR / 25;
+                    customColorG = sumG / 25;
+                    customColorB = sumB / 25;
+                }
+                UpdateCustomColorUI();
+                cmbTundraScanMode.SelectedIndex = 2;
+                SyncSettingsFromUI(true);
+                SystemSounds.Beep.Play();
+                Log(string.Format("Picked Creature Color at ({0},{1}): RGB({2}, {3}, {4}) [Mode -> Custom Color]",
+                    cur.X, cur.Y, customColorR, customColorG, customColorB));
+            }
+            catch (Exception ex)
+            {
+                Log("Color sample error: " + ex.Message);
+            }
+        };
+        cdTimer.Start();
+    }
+
+    private void UpdateCustomColorUI()
+    {
+        pnlColorSwatch.BackColor = Color.FromArgb(
+            Math.Max(0, Math.Min(255, customColorR)),
+            Math.Max(0, Math.Min(255, customColorG)),
+            Math.Max(0, Math.Min(255, customColorB)));
+        lblPickedColor.Text = string.Format("({0},{1},{2})", customColorR, customColorG, customColorB);
+    }
+
     // ================= Settings Persistence & Thread-Safe Access =================
     private static string GetSettingsFilePath()
     {
@@ -546,6 +827,20 @@ public class MainForm : Form
         numCamMaxSec.ValueChanged += onChanged;
         numCamDragPx.ValueChanged += onChanged;
         chkCamArrowAssist.CheckedChanged += onChanged;
+
+        chkTundraScan.CheckedChanged += onChanged;
+        cmbTundraScanMode.SelectedIndexChanged += onChanged;
+        numTundraColorTol.ValueChanged += onChanged;
+        chkBatCycle.CheckedChanged += onChanged;
+        txtBatSlots.TextChanged += onChanged;
+        chkBatOnlyAutoClick.CheckedChanged += onChanged;
+        numBatSwings.ValueChanged += onChanged;
+        numBatSwingMs.ValueChanged += onChanged;
+        numBatSwitchMs.ValueChanged += onChanged;
+        chkTundraPatrol.CheckedChanged += onChanged;
+        numTundraIdleSec.ValueChanged += onChanged;
+        numTundraMoveMs.ValueChanged += onChanged;
+        chkTundraJump.CheckedChanged += onChanged;
     }
 
     private BotSettings ReadSettingsFromUI()
@@ -567,6 +862,23 @@ public class MainForm : Form
         s.CamMaxSec = (int)numCamMaxSec.Value;
         s.CamDragPx = (int)numCamDragPx.Value;
         s.CamArrowAssist = chkCamArrowAssist.Checked;
+
+        s.TundraScanEnabled = chkTundraScan.Checked;
+        s.TundraScanMode = cmbTundraScanMode.SelectedIndex >= 0 ? cmbTundraScanMode.SelectedIndex : 0;
+        s.TundraCustomR = customColorR;
+        s.TundraCustomG = customColorG;
+        s.TundraCustomB = customColorB;
+        s.TundraColorTol = (int)numTundraColorTol.Value;
+        s.BatCycleEnabled = chkBatCycle.Checked;
+        s.BatSlots = txtBatSlots.Text != null ? txtBatSlots.Text.Trim() : "1,3,4,5";
+        s.BatOnlyAutoClick = chkBatOnlyAutoClick.Checked;
+        s.BatSwingsPerSlot = (int)numBatSwings.Value;
+        s.BatSwingDelayMs = (int)numBatSwingMs.Value;
+        s.BatSwitchDelayMs = (int)numBatSwitchMs.Value;
+        s.TundraPatrolEnabled = chkTundraPatrol.Checked;
+        s.TundraIdleSec = (int)numTundraIdleSec.Value;
+        s.TundraMoveHoldMs = (int)numTundraMoveMs.Value;
+        s.TundraJumpEnabled = chkTundraJump.Checked;
         return s;
     }
 
@@ -622,7 +934,23 @@ public class MainForm : Form
                 "camMinSec=" + s.CamMinSec.ToString(CultureInfo.InvariantCulture),
                 "camMaxSec=" + s.CamMaxSec.ToString(CultureInfo.InvariantCulture),
                 "camDragPx=" + s.CamDragPx.ToString(CultureInfo.InvariantCulture),
-                "camArrowAssist=" + (s.CamArrowAssist ? "1" : "0")
+                "camArrowAssist=" + (s.CamArrowAssist ? "1" : "0"),
+                "tundraScan=" + (s.TundraScanEnabled ? "1" : "0"),
+                "tundraScanMode=" + s.TundraScanMode.ToString(CultureInfo.InvariantCulture),
+                "tundraCustomR=" + s.TundraCustomR.ToString(CultureInfo.InvariantCulture),
+                "tundraCustomG=" + s.TundraCustomG.ToString(CultureInfo.InvariantCulture),
+                "tundraCustomB=" + s.TundraCustomB.ToString(CultureInfo.InvariantCulture),
+                "tundraColorTol=" + s.TundraColorTol.ToString(CultureInfo.InvariantCulture),
+                "batCycle=" + (s.BatCycleEnabled ? "1" : "0"),
+                "batSlots=" + s.BatSlots,
+                "batOnlyAutoClick=" + (s.BatOnlyAutoClick ? "1" : "0"),
+                "batSwings=" + s.BatSwingsPerSlot.ToString(CultureInfo.InvariantCulture),
+                "batSwingMs=" + s.BatSwingDelayMs.ToString(CultureInfo.InvariantCulture),
+                "batSwitchMs=" + s.BatSwitchDelayMs.ToString(CultureInfo.InvariantCulture),
+                "tundraPatrol=" + (s.TundraPatrolEnabled ? "1" : "0"),
+                "tundraIdleSec=" + s.TundraIdleSec.ToString(CultureInfo.InvariantCulture),
+                "tundraMoveMs=" + s.TundraMoveHoldMs.ToString(CultureInfo.InvariantCulture),
+                "tundraJump=" + (s.TundraJumpEnabled ? "1" : "0")
             };
             File.WriteAllLines(path, lines);
         }
@@ -682,7 +1010,42 @@ public class MainForm : Form
                     SetNumClamped(numCamDragPx, intVal);
                 else if (key == "camArrowAssist")
                     chkCamArrowAssist.Checked = (val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase));
+                else if (key == "tundraScan")
+                    chkTundraScan.Checked = (val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase));
+                else if (key == "tundraScanMode" && int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out intVal))
+                {
+                    if (intVal >= 0 && intVal < cmbTundraScanMode.Items.Count) cmbTundraScanMode.SelectedIndex = intVal;
+                }
+                else if (key == "tundraCustomR" && int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out intVal))
+                    customColorR = Math.Max(0, Math.Min(255, intVal));
+                else if (key == "tundraCustomG" && int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out intVal))
+                    customColorG = Math.Max(0, Math.Min(255, intVal));
+                else if (key == "tundraCustomB" && int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out intVal))
+                    customColorB = Math.Max(0, Math.Min(255, intVal));
+                else if (key == "tundraColorTol" && int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out intVal))
+                    SetNumClamped(numTundraColorTol, intVal);
+                else if (key == "batCycle")
+                    chkBatCycle.Checked = (val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase));
+                else if (key == "batSlots")
+                    txtBatSlots.Text = val;
+                else if (key == "batOnlyAutoClick")
+                    chkBatOnlyAutoClick.Checked = (val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase));
+                else if (key == "batSwings" && int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out intVal))
+                    SetNumClamped(numBatSwings, intVal);
+                else if (key == "batSwingMs" && int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out intVal))
+                    SetNumClamped(numBatSwingMs, intVal);
+                else if (key == "batSwitchMs" && int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out intVal))
+                    SetNumClamped(numBatSwitchMs, intVal);
+                else if (key == "tundraPatrol")
+                    chkTundraPatrol.Checked = (val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase));
+                else if (key == "tundraIdleSec" && int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out intVal))
+                    SetNumClamped(numTundraIdleSec, intVal);
+                else if (key == "tundraMoveMs" && int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out intVal))
+                    SetNumClamped(numTundraMoveMs, intVal);
+                else if (key == "tundraJump")
+                    chkTundraJump.Checked = (val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase));
             }
+            UpdateCustomColorUI();
         }
         catch
         {
@@ -739,7 +1102,7 @@ public class MainForm : Form
         return false;
     }
 
-    // ================= Smooth Right-Click Camera Rotation (Safe for Treadmill & Fishing) =================
+    // ================= Smooth Right-Click Camera Rotation =================
     private void PerformSmoothCameraRotate(BotSettings settings, long? runId)
     {
         bool rightDown = false;
@@ -768,13 +1131,11 @@ public class MainForm : Form
                 if (totalPixels < 40) totalPixels = 40;
             }
 
-            // Randomly pick initial direction (Left = -1, Right = +1)
             int dir = (NextRand(0, 2) == 0) ? 1 : -1;
             int steps = 16;
             int stepDx = (totalPixels / steps) * dir;
             int stepDy = NextRand(-1, 2);
 
-            // Hold Right Mouse Button to rotate camera in Roblox
             mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0);
             rightDown = true;
 
@@ -787,7 +1148,6 @@ public class MainForm : Form
                 Thread.Sleep(55);
             }
 
-            // Smoothly drag camera out using relative mouse_event deltas only
             int walkedSteps = 0;
             for (int i = 0; i < steps; i++)
             {
@@ -804,7 +1164,6 @@ public class MainForm : Form
                 }
             }
 
-            // Brief human pause at peak of camera look
             if (!runId.HasValue || IsActiveRun(runId.Value))
             {
                 int pauseMs = NextRand(120, 260);
@@ -812,7 +1171,6 @@ public class MainForm : Form
                 else Thread.Sleep(pauseMs);
             }
 
-            // Smoothly return camera back to original center angle so view never drifts
             for (int i = 0; i < walkedSteps; i++)
             {
                 mouse_event(MOUSEEVENTF_MOVE, -stepDx, -stepDy, 0, 0);
@@ -825,7 +1183,6 @@ public class MainForm : Form
 
             if (runId.HasValue && !IsActiveRun(runId.Value)) return;
 
-            // Optional Left/Right arrow camera nudge (rotates Roblox camera without walking/stepping off treadmill)
             if (settings.CamArrowAssist)
             {
                 if (runId.HasValue)
@@ -867,6 +1224,38 @@ public class MainForm : Form
             {
                 mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0);
             }
+        }
+    }
+
+    private void SteerCameraHorizontal(int totalDeltaPx, long runId)
+    {
+        if (totalDeltaPx == 0 || !IsActiveRun(runId)) return;
+        bool rightDown = false;
+        try
+        {
+            Rectangle screen = Screen.PrimaryScreen.Bounds;
+            Cursor.Position = new Point(screen.Width / 2, (int)(screen.Height * 0.42));
+            if (!SleepInterruptibly(30, runId)) return;
+
+            mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0);
+            rightDown = true;
+            if (!SleepInterruptibly(30, runId)) return;
+
+            int steps = 6;
+            int stepDx = totalDeltaPx / steps;
+            int remDx = totalDeltaPx - (stepDx * steps);
+            for (int i = 0; i < steps; i++)
+            {
+                if (!IsActiveRun(runId)) break;
+                int d = stepDx + (i == 0 ? remDx : 0);
+                if (d != 0) mouse_event(MOUSEEVENTF_MOVE, d, 0, 0, 0);
+                if (!SleepInterruptibly(14, runId)) break;
+            }
+            Thread.Sleep(25);
+        }
+        finally
+        {
+            if (rightDown) mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0);
         }
     }
 
@@ -928,6 +1317,20 @@ public class MainForm : Form
         MessageBox.Show(msg, "Radar Test", MessageBoxButtons.OK, detected ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
     }
 
+    private void TestCreatureScanNow()
+    {
+        SyncSettingsFromUI(true);
+        BotSettings s = GetCurrentSettings();
+        int tx, ty, clusterPx;
+        bool found = ScanForCreatureCluster(s, out tx, out ty, out clusterPx);
+        string modeName = (cmbTundraScanMode.SelectedItem != null) ? cmbTundraScanMode.SelectedItem.ToString() : "Auto";
+        string msg = found
+            ? string.Format("Creature Cluster FOUND!\nMode: {0}\nCenter: X={1}, Y={2}\nCluster Density: {3} px", modeName, tx, ty, clusterPx)
+            : string.Format("No creature cluster detected right now.\nMode: {0}\nTip: Use 'Pick Color (3s)' directly on a monster if Auto mode ignores its colors.", modeName);
+        Log(msg.Replace("\n", " | "));
+        MessageBox.Show(msg, "Creature Scan Test", MessageBoxButtons.OK, found ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+    }
+
     private void UpdateRadarLabel(bool isBite, int redCount, bool force)
     {
         DateTime now = DateTime.UtcNow;
@@ -948,7 +1351,7 @@ public class MainForm : Form
         });
     }
 
-    // ================= Thread-Safe High-Precision STOP Button Radar =================
+    // ================= Fishing STOP Button Radar =================
     private static bool ScanForStopButtonFast(out int redPixelCount, out int threshold)
     {
         redPixelCount = 0;
@@ -1013,29 +1416,198 @@ public class MainForm : Form
         }
     }
 
+    // ================= Tundra Creature Cluster Scanner =================
+    private static bool ScanForCreatureCluster(BotSettings settings, out int targetScreenX, out int targetScreenY, out int clusterPx)
+    {
+        targetScreenX = 0;
+        targetScreenY = 0;
+        clusterPx = 0;
+
+        lock (tundraLock)
+        {
+            try
+            {
+                if (tundraBmp == null || tundraGraphics == null) return false;
+                Rectangle screen = Screen.PrimaryScreen.Bounds;
+                int minX = (int)(screen.Width * 0.10);
+                int maxX = (int)(screen.Width * 0.90);
+                int minY = (int)(screen.Height * 0.16);
+                int maxY = (int)(screen.Height * 0.78);
+
+                int width = maxX - minX;
+                int height = maxY - minY;
+                if (width <= 0 || height <= 0) return false;
+
+                if (tundraBmp.Width != width || tundraBmp.Height != height)
+                {
+                    tundraGraphics.Dispose();
+                    tundraBmp.Dispose();
+                    tundraBmp = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+                    tundraGraphics = Graphics.FromImage(tundraBmp);
+                }
+
+                tundraGraphics.CopyFromScreen(minX, minY, 0, 0, new Size(width, height), CopyPixelOperation.SourceCopy);
+
+                BitmapData data = tundraBmp.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                int bytes = Math.Abs(data.Stride) * height;
+                byte[] rgbValues = new byte[bytes];
+                Marshal.Copy(data.Scan0, rgbValues, 0, bytes);
+                tundraBmp.UnlockBits(data);
+
+                const int cellSize = 32;
+                int cols = Math.Max(1, (width + cellSize - 1) / cellSize);
+                int rows = Math.Max(1, (height + cellSize - 1) / cellSize);
+                int[] cellCounts = new int[cols * rows];
+                long[] cellSumX = new long[cols * rows];
+                long[] cellSumY = new long[cols * rows];
+
+                int mode = settings.TundraScanMode;
+                int tol = settings.TundraColorTol;
+                int tR = settings.TundraCustomR;
+                int tG = settings.TundraCustomG;
+                int tB = settings.TundraCustomB;
+
+                int stride = data.Stride;
+                for (int y = 0; y < height; y += 4)
+                {
+                    int rowIdx = y * stride;
+                    int cy = y / cellSize;
+                    for (int x = 0; x < width; x += 4)
+                    {
+                        int idx = rowIdx + (x * 3);
+                        int b = rgbValues[idx];
+                        int g = rgbValues[idx + 1];
+                        int r = rgbValues[idx + 2];
+
+                        bool match = false;
+                        if (mode == 2)
+                        {
+                            if (Math.Abs(r - tR) <= tol && Math.Abs(g - tG) <= tol && Math.Abs(b - tB) <= tol)
+                            {
+                                match = true;
+                            }
+                        }
+                        else if (mode == 1)
+                        {
+                            if (r > 195 && g < 90 && b < 90 && (r - Math.Max(g, b)) > 105)
+                            {
+                                match = true;
+                            }
+                        }
+                        else
+                        {
+                            if (r > 195 && g < 85 && b < 85 && (r - Math.Max(g, b)) > 105)
+                            {
+                                match = true;
+                            }
+                            else
+                            {
+                                int maxC = Math.Max(r, Math.Max(g, b));
+                                int minC = Math.Min(r, Math.Min(g, b));
+                                int sat = maxC - minC;
+                                bool isPaleSky = (r > 145 && g > 180 && b > 215);
+                                if (sat >= 90 && maxC >= 110 && !isPaleSky)
+                                {
+                                    match = true;
+                                }
+                            }
+                        }
+
+                        if (match)
+                        {
+                            int cx = x / cellSize;
+                            int cellIdx = cy * cols + cx;
+                            cellCounts[cellIdx]++;
+                            cellSumX[cellIdx] += x;
+                            cellSumY[cellIdx] += y;
+                        }
+                    }
+                }
+
+                int bestScore = 0;
+                int bestCx = -1;
+                int bestCy = -1;
+                for (int cy = 0; cy < rows; cy++)
+                {
+                    for (int cx = 0; cx < cols; cx++)
+                    {
+                        int score = 0;
+                        for (int dy = -1; dy <= 1; dy++)
+                        {
+                            int ny = cy + dy;
+                            if (ny < 0 || ny >= rows) continue;
+                            for (int dx = -1; dx <= 1; dx++)
+                            {
+                                int nx = cx + dx;
+                                if (nx < 0 || nx >= cols) continue;
+                                score += cellCounts[ny * cols + nx];
+                            }
+                        }
+                        if (score > bestScore)
+                        {
+                            bestScore = score;
+                            bestCx = cx;
+                            bestCy = cy;
+                        }
+                    }
+                }
+
+                if (bestScore < 8 || bestCx < 0) return false;
+
+                long totalX = 0;
+                long totalY = 0;
+                int totalPts = 0;
+                for (int dy = -1; dy <= 1; dy++)
+                {
+                    int ny = bestCy + dy;
+                    if (ny < 0 || ny >= rows) continue;
+                    for (int dx = -1; dx <= 1; dx++)
+                    {
+                        int nx = bestCx + dx;
+                        if (nx < 0 || nx >= cols) continue;
+                        int ci = ny * cols + nx;
+                        totalX += cellSumX[ci];
+                        totalY += cellSumY[ci];
+                        totalPts += cellCounts[ci];
+                    }
+                }
+
+                if (totalPts <= 0) return false;
+                targetScreenX = minX + (int)(totalX / totalPts);
+                targetScreenY = minY + (int)(totalY / totalPts);
+                clusterPx = totalPts;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+    }
+
     // ================= Mode Toggles =================
     private void ToggleFishingBot()
     {
-        if (IsBotRunning())
-        {
-            StopAllBots();
-        }
-        else
-        {
-            StartFishingBot();
-        }
+        if (IsBotRunning()) StopAllBots();
+        else StartFishingBot();
     }
 
     private void ToggleTreadmillBot()
     {
-        if (IsBotRunning())
-        {
-            StopAllBots();
-        }
-        else
-        {
-            StartTreadmillBot();
-        }
+        if (IsBotRunning()) StopAllBots();
+        else StartTreadmillBot();
+    }
+
+    private void ToggleTundraBot()
+    {
+        if (IsBotRunning()) StopAllBots();
+        else StartTundraBot();
+    }
+
+    private void ToggleBatSwitchBot()
+    {
+        if (IsBotRunning()) StopAllBots();
+        else StartBatSwitchOnlyBot();
     }
 
     private long BeginRun(BotMode mode)
@@ -1050,6 +1622,26 @@ public class MainForm : Form
         }
     }
 
+    private void SetHeaderRunningState(BotMode mode)
+    {
+        btnToggleFishing.Enabled   = (mode == BotMode.Idle || mode == BotMode.Fishing);
+        btnToggleTreadmill.Enabled = (mode == BotMode.Idle || mode == BotMode.Treadmill);
+        btnToggleTundra.Enabled    = (mode == BotMode.Idle || mode == BotMode.Tundra);
+        btnToggleBatSwitch.Enabled = (mode == BotMode.Idle || mode == BotMode.BatSwitchOnly);
+
+        btnToggleFishing.Text   = (mode == BotMode.Fishing)   ? "STOP FISH (F6)"   : "FISHING (F6)";
+        btnToggleFishing.BackColor   = (mode == BotMode.Fishing)   ? Color.FromArgb(243, 139, 168) : Color.FromArgb(166, 227, 161);
+
+        btnToggleTreadmill.Text = (mode == BotMode.Treadmill) ? "STOP TREAD (F8)"  : "TREADMILL (F8)";
+        btnToggleTreadmill.BackColor = (mode == BotMode.Treadmill) ? Color.FromArgb(243, 139, 168) : Color.FromArgb(137, 180, 250);
+
+        btnToggleTundra.Text    = (mode == BotMode.Tundra)    ? "STOP TUNDRA (F9)" : "TUNDRA (F9)";
+        btnToggleTundra.BackColor    = (mode == BotMode.Tundra)    ? Color.FromArgb(243, 139, 168) : Color.FromArgb(137, 220, 235);
+
+        btnToggleBatSwitch.Text = (mode == BotMode.BatSwitchOnly) ? "STOP BATS (F10)" : "BAT SWITCH (F10)";
+        btnToggleBatSwitch.BackColor = (mode == BotMode.BatSwitchOnly) ? Color.FromArgb(243, 139, 168) : Color.FromArgb(203, 166, 247);
+    }
+
     private void StartFishingBot()
     {
         SyncSettingsFromUI(true);
@@ -1057,10 +1649,7 @@ public class MainForm : Form
         if (runId == 0) return;
 
         startTime = DateTime.Now;
-
-        btnToggleFishing.Text = "STOP FISHING (F6)";
-        btnToggleFishing.BackColor = Color.FromArgb(243, 139, 168);
-        btnToggleTreadmill.Enabled = false;
+        SetHeaderRunningState(BotMode.Fishing);
         lblFishCount.Text = string.Format("Fish Caught: {0}", fishCaught);
         lblStatus.Text = "STATUS: FISHING RUNNING (Press F6 to Stop)";
         lblStatus.ForeColor = Color.FromArgb(166, 227, 161);
@@ -1080,10 +1669,7 @@ public class MainForm : Form
         if (runId == 0) return;
 
         startTime = DateTime.Now;
-
-        btnToggleTreadmill.Text = "STOP TREADMILL (F8)";
-        btnToggleTreadmill.BackColor = Color.FromArgb(243, 139, 168);
-        btnToggleFishing.Enabled = false;
+        SetHeaderRunningState(BotMode.Treadmill);
         lblFishCount.Text = string.Format("Cam Rotates: {0}", camRotationsDone);
         lblStatus.Text = "STATUS: TREADMILL AFK RUNNING (Press F8 to Stop)";
         lblStatus.ForeColor = Color.FromArgb(137, 180, 250);
@@ -1092,6 +1678,60 @@ public class MainForm : Form
         SystemSounds.Asterisk.Play();
 
         botThread = new Thread(delegate() { TreadmillBotLoop(runId); });
+        botThread.IsBackground = true;
+        botThread.Start();
+    }
+
+    private void StartTundraBot()
+    {
+        SyncSettingsFromUI(true);
+        long runId = BeginRun(BotMode.Tundra);
+        if (runId == 0) return;
+
+        startTime = DateTime.Now;
+        SetHeaderRunningState(BotMode.Tundra);
+        lblFishCount.Text = string.Format("Tundra Cycles: {0}", tundraCycles);
+        lblStatus.Text = "STATUS: TUNDRA AFK RUNNING (Press F9 to Stop)";
+        lblStatus.ForeColor = Color.FromArgb(137, 220, 235);
+
+        BotSettings snap = GetCurrentSettings();
+        Log(string.Format("Tundra AFK STARTED! Bats=[{0}], Scan={1}, 30s Idle Move={2} ({3}s). Focus Roblox within 1.5s!",
+            snap.BatSlots, snap.TundraScanEnabled ? "ON" : "OFF", snap.TundraPatrolEnabled ? "ON" : "OFF", snap.TundraIdleSec));
+        SystemSounds.Asterisk.Play();
+
+        botThread = new Thread(delegate() { TundraBotLoop(runId); });
+        botThread.IsBackground = true;
+        botThread.Start();
+    }
+
+    private void StartBatSwitchOnlyBot()
+    {
+        SyncSettingsFromUI(true);
+        long runId = BeginRun(BotMode.BatSwitchOnly);
+        if (runId == 0) return;
+
+        startTime = DateTime.Now;
+        SetHeaderRunningState(BotMode.BatSwitchOnly);
+        lblFishCount.Text = string.Format("Bat Switches: {0}", manualBatSwitches);
+
+        BotSettings snap = GetCurrentSettings();
+        if (snap.BatOnlyAutoClick)
+        {
+            lblStatus.Text = "STATUS: BAT SWITCH + AUTO-CLICK ACTIVE (F10 Stop)";
+            Log(string.Format("Bat Switch Only (Auto-Click ON) STARTED! Bats=[{0}]. Steer manually in Roblox!", snap.BatSlots));
+        }
+        else
+        {
+            lblStatus.Text = "STATUS: BAT SWITCH ON YOUR SWINGS (F10 Stop)";
+            Log(string.Format("Bat Switch Only STARTED! Bats=[{0}]. Click manually in Roblox to swing & auto-switch bats!", snap.BatSlots));
+        }
+        lblStatus.ForeColor = Color.FromArgb(203, 166, 247);
+        lblRadar.Text = "Bat Switch Mode: Active (Manual combat — zero auto-walk or camera lock)";
+        lblRadar.ForeColor = Color.FromArgb(203, 166, 247);
+
+        SystemSounds.Asterisk.Play();
+
+        botThread = new Thread(delegate() { BatSwitchOnlyLoop(runId); });
         botThread.IsBackground = true;
         botThread.Start();
     }
@@ -1106,19 +1746,305 @@ public class MainForm : Form
             _runGeneration++;
         }
 
-        btnToggleFishing.Text = "START FISHING (F6)";
-        btnToggleFishing.BackColor = Color.FromArgb(166, 227, 161);
-        btnToggleFishing.Enabled = true;
-
-        btnToggleTreadmill.Text = "TREADMILL AFK (F8)";
-        btnToggleTreadmill.BackColor = Color.FromArgb(137, 180, 250);
-        btnToggleTreadmill.Enabled = true;
-
-        lblStatus.Text = "STATUS: STOPPED (F6 = Fishing | F8 = Treadmill)";
+        SetHeaderRunningState(BotMode.Idle);
+        lblStatus.Text = "STATUS: STOPPED (F6=Fish | F8=Treadmill | F9=Tundra | F10=Bat Switch)";
         lblStatus.ForeColor = Color.FromArgb(249, 226, 175);
 
         Log("Bot STOPPED.");
         SystemSounds.Exclamation.Play();
+    }
+
+    // ================= Dedicated "Only Bat Switch" Manual Fight Loop (F10) =================
+    private void BatSwitchOnlyLoop(long runId)
+    {
+        int batIndex = 0;
+        bool wasLeftDown = false;
+        DateTime lastSwitchTime = DateTime.MinValue;
+
+        while (IsActiveRun(runId))
+        {
+            try
+            {
+                BotSettings settings = GetCurrentSettings();
+                List<byte> batKeys = ParseBatKeys(settings.BatSlots);
+                if (batKeys.Count == 0)
+                {
+                    if (!SleepInterruptibly(100, runId)) break;
+                    continue;
+                }
+
+                // Never hijack clicks while the user is clicking inside our own Bot window
+                bool botWindowFocused = (mainFormHandle != IntPtr.Zero && GetForegroundWindow() == mainFormHandle);
+
+                if (settings.BatOnlyAutoClick)
+                {
+                    if (!botWindowFocused)
+                    {
+                        byte keyToEquip = batKeys[batIndex % batKeys.Count];
+                        batIndex = (batIndex + 1) % batKeys.Count;
+
+                        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+                        Thread.Sleep(22);
+                        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+
+                        int swDelay = settings.BatSwitchDelayMs;
+                        if (settings.Randomize) swDelay = Math.Max(35, swDelay + NextRand(-10, 15));
+                        if (!SleepInterruptibly(swDelay, runId)) break;
+
+                        SimulateKeyPress(keyToEquip, 35);
+                        manualBatSwitches++;
+                        InvokeAction(delegate {
+                            lblFishCount.Text = string.Format("Bat Switches: {0}", manualBatSwitches);
+                        });
+
+                        int swingGap = Math.Max(40, settings.BatSwingDelayMs - swDelay);
+                        if (!SleepInterruptibly(swingGap, runId)) break;
+                    }
+                    else
+                    {
+                        if (!SleepInterruptibly(80, runId)) break;
+                    }
+                }
+                else
+                {
+                    bool isLeftDown = !botWindowFocused && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+                    DateTime now = DateTime.UtcNow;
+
+                    // Trigger on manual click press OR continuous hold past Swing Delay
+                    bool newClickEdge = isLeftDown && !wasLeftDown;
+                    bool heldRepeat = isLeftDown && (now - lastSwitchTime).TotalMilliseconds >= Math.Max(120, settings.BatSwingDelayMs + settings.BatSwitchDelayMs);
+
+                    wasLeftDown = isLeftDown;
+
+                    if (newClickEdge || heldRepeat)
+                    {
+                        // Let Roblox register the Left-Click swing with the current bat first!
+                        int waitBeforeSwap = settings.BatSwitchDelayMs;
+                        if (settings.Randomize) waitBeforeSwap = Math.Max(35, waitBeforeSwap + NextRand(-10, 12));
+                        if (!SleepInterruptibly(waitBeforeSwap, runId)) break;
+
+                        byte nextBatKey = batKeys[batIndex % batKeys.Count];
+                        batIndex = (batIndex + 1) % batKeys.Count;
+
+                        SimulateKeyPress(nextBatKey, 35);
+                        lastSwitchTime = DateTime.UtcNow;
+                        manualBatSwitches++;
+
+                        InvokeAction(delegate {
+                            lblFishCount.Text = string.Format("Bat Switches: {0}", manualBatSwitches);
+                        });
+                    }
+                    Thread.Sleep(10);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("Bat switch loop error: " + ex.Message);
+                SleepInterruptibly(200, runId);
+            }
+        }
+    }
+
+    // ================= Dedicated Tundra / Creature AFK Loop (F9) =================
+    private static List<byte> ParseBatKeys(string text)
+    {
+        List<byte> result = new List<byte>();
+        if (string.IsNullOrEmpty(text)) return result;
+
+        string[] parts = text.Split(new char[] { ',', ' ', ';', '-', '|' }, StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < parts.Length; i++)
+        {
+            string p = parts[i].Trim();
+            if (p.Length == 0) continue;
+            byte vk = GetVirtualKey(p, 0);
+            if (vk != 0) result.Add(vk);
+        }
+        return result;
+    }
+
+    private void ExecuteBatCycle(BotSettings settings, long runId, List<byte> batKeys, ref int batIndex)
+    {
+        Rectangle screen = Screen.PrimaryScreen.Bounds;
+        int clickX = screen.Width / 2;
+        int clickY = (int)(screen.Height * 0.48);
+
+        int swings = Math.Max(1, settings.BatSwingsPerSlot);
+        for (int s = 0; s < swings; s++)
+        {
+            if (!IsActiveRun(runId)) return;
+
+            Cursor.Position = new Point(clickX, clickY);
+            mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+            Thread.Sleep(22);
+            mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+
+            int swingDelay = settings.BatSwingDelayMs;
+            if (settings.Randomize) swingDelay = Math.Max(45, swingDelay + NextRand(-20, 25));
+            if (!SleepInterruptibly(swingDelay, runId)) return;
+        }
+
+        // Switch bat cleanly right after swinging (Bat Switch on Swing!)
+        if (settings.BatCycleEnabled && batKeys.Count > 0)
+        {
+            byte keyToEquip = batKeys[batIndex % batKeys.Count];
+            batIndex = (batIndex + 1) % batKeys.Count;
+
+            SimulateKeyPress(keyToEquip, 40);
+            int swDelay = settings.BatSwitchDelayMs;
+            if (settings.Randomize) swDelay = Math.Max(35, swDelay + NextRand(-12, 18));
+            if (!SleepInterruptibly(swDelay, runId)) return;
+        }
+
+        tundraCycles++;
+        InvokeAction(delegate {
+            lblFishCount.Text = string.Format("Tundra Cycles: {0}", tundraCycles);
+        });
+    }
+
+    private void PerformIdleForwardBackStep(BotSettings settings, long runId, ref bool nextForward)
+    {
+        byte moveKey = nextForward ? (byte)Keys.W : (byte)Keys.S;
+        string dirName = nextForward ? "FORWARD (W)" : "BACKWARD (S)";
+        nextForward = !nextForward;
+
+        int holdMs = settings.TundraMoveHoldMs;
+        if (settings.Randomize) holdMs = Math.Max(100, holdMs + NextRand(-60, 80));
+
+        Log(string.Format("Idle threshold ({0}s) reached -> stepping {1} for {2}ms...",
+            settings.TundraIdleSec, dirName, holdMs));
+
+        InvokeAction(delegate {
+            lblStatus.Text = string.Format("STATUS: TUNDRA - Patrol Step {0}...", dirName);
+            lblStatus.ForeColor = Color.FromArgb(249, 226, 175);
+        });
+
+        HoldKeyInterruptibly(moveKey, holdMs, runId);
+        if (!IsActiveRun(runId)) return;
+
+        if (settings.TundraJumpEnabled)
+        {
+            SimulateKeyPress((byte)Keys.Space, 55);
+            if (!SleepInterruptibly(150, runId)) return;
+        }
+
+        if (settings.TundraScanEnabled)
+        {
+            int pan = NextRand(0, 2) == 0 ? 95 : -95;
+            SteerCameraHorizontal(pan, runId);
+        }
+    }
+
+    private void TundraBotLoop(long runId)
+    {
+        if (!SleepInterruptibly(1500, runId)) return;
+
+        int batIndex = 0;
+        bool nextForward = true;
+        DateTime lastActiveTime = DateTime.UtcNow;
+        DateTime lastSearchPan = DateTime.UtcNow;
+
+        while (IsActiveRun(runId))
+        {
+            try
+            {
+                BotSettings settings = GetCurrentSettings();
+                List<byte> batKeys = ParseBatKeys(settings.BatSlots);
+
+                if (settings.TundraScanEnabled)
+                {
+                    int targetX, targetY, clusterPx;
+                    bool found = ScanForCreatureCluster(settings, out targetX, out targetY, out clusterPx);
+
+                    InvokeAction(delegate {
+                        if (found)
+                        {
+                            lblRadar.Text = string.Format("Creature Radar: LOCKED at ({0},{1}) [{2} px]", targetX, targetY, clusterPx);
+                            lblRadar.ForeColor = Color.FromArgb(166, 227, 161);
+                        }
+                        else
+                        {
+                            int idleSecLeft = Math.Max(0, settings.TundraIdleSec - (int)(DateTime.UtcNow - lastActiveTime).TotalSeconds);
+                            lblRadar.Text = string.Format("Creature Radar: Scanning... (Idle step in {0}s)", idleSecLeft);
+                            lblRadar.ForeColor = Color.FromArgb(148, 226, 213);
+                        }
+                    });
+
+                    if (found)
+                    {
+                        lastActiveTime = DateTime.UtcNow;
+                        Rectangle screen = Screen.PrimaryScreen.Bounds;
+                        int centerX = screen.Width / 2;
+                        int dx = targetX - centerX;
+
+                        InvokeAction(delegate {
+                            lblStatus.Text = string.Format("STATUS: TUNDRA - Moving to Creature (dx={0}, {1}px)", dx, clusterPx);
+                            lblStatus.ForeColor = Color.FromArgb(166, 227, 161);
+                        });
+
+                        if (Math.Abs(dx) > 75)
+                        {
+                            int steerPx = Math.Max(-95, Math.Min(95, (int)(dx * 0.28)));
+                            SteerCameraHorizontal(steerPx, runId);
+                            if (!IsActiveRun(runId)) break;
+                        }
+
+                        if (clusterPx < 65 || targetY < (int)(screen.Height * 0.42))
+                        {
+                            HoldKeyInterruptibly((byte)Keys.W, 320, runId);
+                            if (!IsActiveRun(runId)) break;
+                        }
+
+                        ExecuteBatCycle(settings, runId, batKeys, ref batIndex);
+                    }
+                    else
+                    {
+                        double idleElapsed = (DateTime.UtcNow - lastActiveTime).TotalSeconds;
+                        if (settings.TundraPatrolEnabled && idleElapsed >= settings.TundraIdleSec)
+                        {
+                            PerformIdleForwardBackStep(settings, runId, ref nextForward);
+                            lastActiveTime = DateTime.UtcNow;
+                            lastSearchPan = DateTime.UtcNow;
+                            if (!IsActiveRun(runId)) break;
+                            ExecuteBatCycle(settings, runId, batKeys, ref batIndex);
+                        }
+                        else
+                        {
+                            if ((DateTime.UtcNow - lastSearchPan).TotalSeconds >= 6.0)
+                            {
+                                SteerCameraHorizontal(65, runId);
+                                lastSearchPan = DateTime.UtcNow;
+                            }
+                            if (!SleepInterruptibly(180, runId)) break;
+                        }
+                    }
+                }
+                else
+                {
+                    InvokeAction(delegate {
+                        int idleSecLeft = Math.Max(0, settings.TundraIdleSec - (int)(DateTime.UtcNow - lastActiveTime).TotalSeconds);
+                        lblStatus.Text = string.Format("STATUS: TUNDRA - Bat Switch Active (Move in {0}s)", idleSecLeft);
+                        lblStatus.ForeColor = Color.FromArgb(137, 220, 235);
+                        lblRadar.Text = "Creature Radar: OFF (Continuous Bat Switch + 30s Idle Move)";
+                        lblRadar.ForeColor = Color.FromArgb(166, 173, 200);
+                    });
+
+                    ExecuteBatCycle(settings, runId, batKeys, ref batIndex);
+                    if (!IsActiveRun(runId)) break;
+
+                    double idleElapsed = (DateTime.UtcNow - lastActiveTime).TotalSeconds;
+                    if (settings.TundraPatrolEnabled && idleElapsed >= settings.TundraIdleSec)
+                    {
+                        PerformIdleForwardBackStep(settings, runId, ref nextForward);
+                        lastActiveTime = DateTime.UtcNow;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("Tundra loop error: " + ex.Message);
+                SleepInterruptibly(500, runId);
+            }
+        }
     }
 
     // ================= Dedicated Treadmill Speed AFK Loop =================
@@ -1126,7 +2052,6 @@ public class MainForm : Form
     {
         if (!SleepInterruptibly(2000, runId)) return;
 
-        // Perform an initial gentle camera check so the user immediately sees it working
         if (IsActiveRun(runId))
         {
             InvokeAction(delegate {
@@ -1182,7 +2107,6 @@ public class MainForm : Form
             {
                 BotSettings settings = GetCurrentSettings();
 
-                // 0. If a minigame is ALREADY on screen right now, reel it in first!
                 int initialRed;
                 int threshold;
                 bool initialDetected = ScanForStopButtonFast(out initialRed, out threshold);
@@ -1193,7 +2117,6 @@ public class MainForm : Form
                     continue;
                 }
 
-                // 1. Smooth Camera Rotate Anti-AFK Check (only while rod is uncast between casts)
                 if (settings.EnableAntiAfk && DateTime.Now >= nextCameraAfk)
                 {
                     InvokeAction(delegate {
@@ -1207,7 +2130,6 @@ public class MainForm : Form
 
                 if (!IsActiveRun(runId)) break;
 
-                // 2. Casting
                 double castHoldSec = settings.CastHoldSec;
                 InvokeAction(delegate {
                     lblStatus.Text = string.Format("STATUS: Charging Cast ({0:F2}s)...", castHoldSec);
@@ -1238,7 +2160,6 @@ public class MainForm : Form
                 Cursor.Position = new Point(targetX, targetY);
                 if (!SleepInterruptibly(80, runId)) break;
 
-                // Hold left-click to hit PERFECT! cast (guarantee LEFTUP even if stopped mid-hold)
                 int holdMs = (int)(settings.CastHoldSec * 1000.0);
                 if (settings.Randomize)
                 {
@@ -1258,10 +2179,8 @@ public class MainForm : Form
                     lblStatus.ForeColor = Color.FromArgb(249, 226, 175);
                 });
 
-                // Wait 1.0s for bobber to land in water
                 if (!SleepInterruptibly(1000, runId)) break;
 
-                // 3. Bite Waiting Loop
                 DateTime waitStart = DateTime.Now;
                 double maxWaitSec = settings.TimeoutSec;
                 bool biteDetected = false;
@@ -1288,7 +2207,6 @@ public class MainForm : Form
 
                 if (!IsActiveRun(runId)) break;
 
-                // 4. Hook & Reel OR Clean Timeout Reset
                 if (biteDetected)
                 {
                     ReelInFish(settings, runId);
@@ -1371,14 +2289,48 @@ public class MainForm : Form
         SleepInterruptibly(postWaitMs, runId);
     }
 
-    private void SimulateKeyPress(byte vk, int holdMs)
+    // ================= Keyboard Helpers (with Hardware ScanCode for Roblox WASD) =================
+    private static bool IsExtendedKey(byte vk)
     {
-        keybd_event(vk, 0, 0, 0);
-        Thread.Sleep(holdMs);
-        keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
+        return vk == (byte)Keys.Left || vk == (byte)Keys.Right || vk == (byte)Keys.Up || vk == (byte)Keys.Down;
     }
 
-    private byte GetVirtualKey(string text, byte fallback)
+    private static void SetKeyState(byte vk, bool down)
+    {
+        byte scan = (byte)MapVirtualKey(vk, 0);
+        uint flags = IsExtendedKey(vk) ? KEYEVENTF_EXTENDEDKEY : 0;
+        if (!down) flags |= KEYEVENTF_KEYUP;
+        keybd_event(vk, scan, flags, 0);
+    }
+
+    private void SimulateKeyPress(byte vk, int holdMs)
+    {
+        SetKeyState(vk, true);
+        try
+        {
+            Thread.Sleep(holdMs);
+        }
+        finally
+        {
+            SetKeyState(vk, false);
+        }
+    }
+
+    private void HoldKeyInterruptibly(byte vk, int holdMs, long runId)
+    {
+        if (!IsActiveRun(runId)) return;
+        SetKeyState(vk, true);
+        try
+        {
+            SleepInterruptibly(holdMs, runId);
+        }
+        finally
+        {
+            SetKeyState(vk, false);
+        }
+    }
+
+    private static byte GetVirtualKey(string text, byte fallback)
     {
         if (string.IsNullOrEmpty(text)) return fallback;
         string trimmed = text.Trim();
@@ -1422,6 +2374,10 @@ public class MainForm : Form
             Log("Warning: Could not register global hotkey F7 (already in use by another app).");
         if (!RegisterHotKey(this.Handle, HOTKEY_ID_F8, 0, VK_F8))
             Log("Warning: Could not register global hotkey F8 (already in use by another app).");
+        if (!RegisterHotKey(this.Handle, HOTKEY_ID_F9, 0, VK_F9))
+            Log("Warning: Could not register global hotkey F9 (already in use by another app).");
+        if (!RegisterHotKey(this.Handle, HOTKEY_ID_F10, 0, VK_F10))
+            Log("Warning: Could not register global hotkey F10 (already in use by another app).");
     }
 
     protected override void WndProc(ref Message m)
@@ -1440,6 +2396,14 @@ public class MainForm : Form
             else if (id == HOTKEY_ID_F8)
             {
                 ToggleTreadmillBot();
+            }
+            else if (id == HOTKEY_ID_F9)
+            {
+                ToggleTundraBot();
+            }
+            else if (id == HOTKEY_ID_F10)
+            {
+                ToggleBatSwitchBot();
             }
         }
         base.WndProc(ref m);
@@ -1461,11 +2425,19 @@ public class MainForm : Form
         UnregisterHotKey(this.Handle, HOTKEY_ID_F6);
         UnregisterHotKey(this.Handle, HOTKEY_ID_F7);
         UnregisterHotKey(this.Handle, HOTKEY_ID_F8);
+        UnregisterHotKey(this.Handle, HOTKEY_ID_F9);
+        UnregisterHotKey(this.Handle, HOTKEY_ID_F10);
 
         lock (radarLock)
         {
             if (radarGraphics != null) { radarGraphics.Dispose(); radarGraphics = null; }
             if (radarBmp != null) { radarBmp.Dispose(); radarBmp = null; }
+        }
+
+        lock (tundraLock)
+        {
+            if (tundraGraphics != null) { tundraGraphics.Dispose(); tundraGraphics = null; }
+            if (tundraBmp != null) { tundraBmp.Dispose(); tundraBmp = null; }
         }
 
         base.OnFormClosing(e);
