@@ -241,6 +241,8 @@ private func carbonHotKeyHandler(
             case 1: sharedAppController?.toggleFishingBot()
             case 2: sharedAppController?.doTurboClickTest()
             case 3: sharedAppController?.toggleTreadmillBot()
+            case 4: sharedAppController?.toggleTundraBot()
+            case 5: sharedAppController?.toggleBatSwitchBot()
             default: break
             }
         }
@@ -259,6 +261,7 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     private var window: NSWindow!
     private let radar = StopButtonRadar()
+    private var tundraModule: TundraBatModule!
 
     // Header UI
     private var lblStatus: NSTextField!
@@ -348,7 +351,7 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         registerGlobalHotkeys()
         startTimers()
         checkPermissionsOnLaunch()
-        log("Bot v5.1 (macOS) ready! Press F6 for Fishing Bot or F8 for Treadmill Camera AFK.")
+        log("Bot v5.1.3 (macOS) ready! F6=Fishing, F8=Treadmill, F9=Tundra AFK, F10=Bat Switch Only.")
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -357,6 +360,7 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     func windowWillClose(_ notification: Notification) {
         syncSettingsFromUI(save: true)
+        tundraModule?.shutdown()
         stateLock.lock()
         _isRunning = false
         _activeMode = .idle
@@ -400,7 +404,7 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
             backing: .buffered,
             defer: false
         )
-        window.title = "Steal an Egg - Smart AFK Fishing & Treadmill Bot (macOS v5.1)"
+        window.title = "Steal an Egg - Smart AFK Fishing, Treadmill & Tundra Bot (macOS v5.1.3)"
         window.center()
         window.delegate = self
 
@@ -463,6 +467,25 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         tab3.view = v3
         buildTab3(in: v3)
         tabView.addTabViewItem(tab3)
+
+        let tab4 = NSTabViewItem(identifier: "tab4")
+        tab4.label = "4. Tundra & Bat Switch"
+        let v4 = FlippedView(frame: NSRect(x: 0, y: 0, width: 630, height: 325))
+        v4.wantsLayer = true
+        v4.layer?.backgroundColor = bgMain.cgColor
+        tab4.view = v4
+        tundraModule = TundraBatModule(
+            log: { [weak self] msg in self?.log(msg) },
+            isHostRunning: { [weak self] in self?.isRunning ?? false },
+            setHostButtonsEnabled: { [weak self] enabled in
+                DispatchQueue.main.async {
+                    self?.btnToggleFishing?.isEnabled = enabled
+                    self?.btnToggleTreadmill?.isEnabled = enabled
+                }
+            }
+        )
+        tundraModule.buildTab(in: v4)
+        tabView.addTabViewItem(tab4)
 
         // Activity Log
         root.addSubview(makeLabel("Activity Log:", x: 18, y: 520, w: 200, size: 12, bold: true, color: fgText))
@@ -801,7 +824,9 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let mappings: [(UInt32, UInt32, String)] = [
             (1, UInt32(kVK_F6), "F6"),
             (2, UInt32(kVK_F7), "F7"),
-            (3, UInt32(kVK_F8), "F8")
+            (3, UInt32(kVK_F8), "F8"),
+            (4, UInt32(kVK_F9), "F9"),
+            (5, UInt32(kVK_F10), "F10")
         ]
         for (id, vk, label) in mappings {
             var ref: EventHotKeyRef?
@@ -920,6 +945,14 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         if isRunning { stopAllBots() } else { startTreadmillBot() }
     }
 
+    func toggleTundraBot() {
+        tundraModule?.toggleTundra()
+    }
+
+    func toggleBatSwitchBot() {
+        tundraModule?.toggleBatSwitch()
+    }
+
     private func beginRun(mode: BotMode) -> UInt64? {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -948,8 +981,13 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     private func startFishingBot() {
+        if tundraModule?.isRunning == true {
+            log("Stop Tundra/Bat Switch first (F9/F10).")
+            return
+        }
         syncSettingsFromUI(save: true)
         guard let runId = beginRun(mode: .fishing) else { return }
+        tundraModule?.setHostBusy(true)
 
         startTime = Date()
         setButtonStyle(btnToggleFishing, title: "STOP FISHING (F6)", bg: colRed, fg: .black)
@@ -966,8 +1004,13 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     private func startTreadmillBot() {
+        if tundraModule?.isRunning == true {
+            log("Stop Tundra/Bat Switch first (F9/F10).")
+            return
+        }
         syncSettingsFromUI(save: true)
         guard let runId = beginRun(mode: .treadmill) else { return }
+        tundraModule?.setHostBusy(true)
 
         startTime = Date()
         setButtonStyle(btnToggleTreadmill, title: "STOP TREADMILL (F8)", bg: colRed, fg: .black)
@@ -1000,6 +1043,7 @@ final class BotAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         btnToggleTreadmill.isEnabled = true
         lblStatus.stringValue = "STATUS: STOPPED (F6 = Fishing | F8 = Treadmill)"
         lblStatus.textColor = colYellow
+        tundraModule?.setHostBusy(false)
         log("Bot STOPPED.")
         NSSound.beep()
     }

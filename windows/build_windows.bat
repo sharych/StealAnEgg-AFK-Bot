@@ -7,6 +7,6 @@ if not exist "%CSC%" (
 )
 set OUT=StealAnEgg_AFK_Fishing_Bot.exe
 if not "%~1"=="" set OUT=%~1
-"%CSC%" /nologo /target:winexe /out:"%OUT%" /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll "%~dp0StealAnEgg_AFK_Bot.cs"
+"%CSC%" /nologo /target:winexe /out:"%OUT%" /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll "%~dp0StealAnEgg_AFK_Bot.cs" "%~dp0TundraBatModule.cs"
 if %ERRORLEVEL% neq 0 exit /b %ERRORLEVEL%
 echo Built Windows executable: %OUT%

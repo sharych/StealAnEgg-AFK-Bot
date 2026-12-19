@@ -17,6 +17,7 @@ swiftc -O -target arm64-apple-macos14.0 \
     -framework Carbon \
     -framework ApplicationServices \
     "$SCRIPT_DIR/main.swift" \
+    "$SCRIPT_DIR/TundraBatModule.swift" \
     -o "$OUT_DIR/StealAnEggBot_arm64"
 
 echo "Compiling x86_64 slice..."
@@ -26,6 +27,7 @@ swiftc -O -target x86_64-apple-macos14.0 \
     -framework Carbon \
     -framework ApplicationServices \
     "$SCRIPT_DIR/main.swift" \
+    "$SCRIPT_DIR/TundraBatModule.swift" \
     -o "$OUT_DIR/StealAnEggBot_x86_64"
 
 echo "Creating Universal Binary..."

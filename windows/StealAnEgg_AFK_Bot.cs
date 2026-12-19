@@ -34,10 +34,14 @@ public class MainForm : Form
     private const int HOTKEY_ID_F6 = 9001;
     private const int HOTKEY_ID_F7 = 9002;
     private const int HOTKEY_ID_F8 = 9003;
+    private const int HOTKEY_ID_F9 = 9004;
+    private const int HOTKEY_ID_F10 = 9005;
     private const int WM_HOTKEY = 0x0312;
     private const uint VK_F6 = 0x75;
     private const uint VK_F7 = 0x76;
     private const uint VK_F8 = 0x77;
+    private const uint VK_F9 = 0x78;
+    private const uint VK_F10 = 0x79;
 
     // ================= GUI Controls =================
     private Button btnToggleFishing;
@@ -74,6 +78,9 @@ public class MainForm : Form
     private CheckBox chkCamArrowAssist;
     private Button btnTestCamRotate;
 
+    // Isolated Tundra & Bat Switch Module (Tab 4)
+    private TundraBatModule tundraModule;
+
     // ================= Thread-Safe State =================
     private volatile bool isRunning = false;
     private Thread botThread = null;
@@ -97,7 +104,7 @@ public class MainForm : Form
 
     private void InitializeComponents()
     {
-        this.Text = "Steal an Egg - Smart AFK Fishing & Treadmill Bot (v5.0)";
+        this.Text = "Steal an Egg - Smart AFK Fishing, Treadmill & Tundra Bot (v5.1.3)";
         this.Size = new Size(680, 760);
         this.StartPosition = FormStartPosition.CenterScreen;
         this.FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -188,6 +195,20 @@ public class MainForm : Form
         TabPage tabTreadmill = new TabPage("3. Treadmill & Camera Anti-AFK");
         tabTreadmill.BackColor = Color.FromArgb(30, 30, 46);
         tabControl.TabPages.Add(tabTreadmill);
+
+        TabPage tabTundra = new TabPage("4. Tundra & Bat Switch");
+        tundraModule = new TundraBatModule(
+            this,
+            delegate(string m) { Log(m); },
+            delegate { return isRunning; },
+            delegate(bool enabled) {
+                InvokeAction(delegate {
+                    if (btnToggleFishing != null) btnToggleFishing.Enabled = enabled;
+                    if (btnToggleTreadmill != null) btnToggleTreadmill.Enabled = enabled;
+                });
+            });
+        tundraModule.BuildTab(tabTundra);
+        tabControl.TabPages.Add(tabTundra);
 
         // --- TAB 1: DETECTION & REELING SPEED ---
         int y = 20;
@@ -408,7 +429,7 @@ public class MainForm : Form
         };
         radarTimer.Start();
 
-        Log("Bot v5.0 ready! Press F6 for Fishing Bot (with your saved defaults), or F8 for Treadmill Camera AFK.");
+        Log("Bot v5.1.3 ready! F6=Fishing (v5.0 engine), F8=Treadmill, F9=Tundra AFK, F10=Bat Switch Only.");
     }
 
     private void AddLabel(Control parent, string text, int x, int y)
@@ -664,8 +685,14 @@ public class MainForm : Form
 
     private void StartFishingBot()
     {
+        if (tundraModule != null && tundraModule.IsRunning)
+        {
+            Log("Stop Tundra/Bat Switch first (F9/F10).");
+            return;
+        }
         if (isRunning) return;
         isRunning = true;
+        if (tundraModule != null) tundraModule.SetHostBusy(true);
         startTime = DateTime.Now;
 
         btnToggleFishing.Text = "STOP FISHING (F6)";
@@ -684,8 +711,14 @@ public class MainForm : Form
 
     private void StartTreadmillBot()
     {
+        if (tundraModule != null && tundraModule.IsRunning)
+        {
+            Log("Stop Tundra/Bat Switch first (F9/F10).");
+            return;
+        }
         if (isRunning) return;
         isRunning = true;
+        if (tundraModule != null) tundraModule.SetHostBusy(true);
         startTime = DateTime.Now;
 
         btnToggleTreadmill.Text = "STOP TREADMILL (F8)";
@@ -717,6 +750,7 @@ public class MainForm : Form
 
         lblStatus.Text = "STATUS: STOPPED (F6 = Fishing | F8 = Treadmill)";
         lblStatus.ForeColor = Color.FromArgb(249, 226, 175);
+        if (tundraModule != null) tundraModule.SetHostBusy(false);
 
         Log("Bot STOPPED.");
         SystemSounds.Exclamation.Play();
@@ -984,6 +1018,10 @@ public class MainForm : Form
         RegisterHotKey(this.Handle, HOTKEY_ID_F6, 0, VK_F6);
         RegisterHotKey(this.Handle, HOTKEY_ID_F7, 0, VK_F7);
         RegisterHotKey(this.Handle, HOTKEY_ID_F8, 0, VK_F8);
+        if (!RegisterHotKey(this.Handle, HOTKEY_ID_F9, 0, VK_F9))
+            Log("Warning: Could not register global hotkey F9 (already in use by another app).");
+        if (!RegisterHotKey(this.Handle, HOTKEY_ID_F10, 0, VK_F10))
+            Log("Warning: Could not register global hotkey F10 (already in use by another app).");
     }
 
     protected override void WndProc(ref Message m)
@@ -1003,6 +1041,14 @@ public class MainForm : Form
             {
                 ToggleTreadmillBot();
             }
+            else if (id == HOTKEY_ID_F9)
+            {
+                if (tundraModule != null) tundraModule.ToggleTundra();
+            }
+            else if (id == HOTKEY_ID_F10)
+            {
+                if (tundraModule != null) tundraModule.ToggleBatSwitch();
+            }
         }
         base.WndProc(ref m);
     }
@@ -1012,6 +1058,9 @@ public class MainForm : Form
         UnregisterHotKey(this.Handle, HOTKEY_ID_F6);
         UnregisterHotKey(this.Handle, HOTKEY_ID_F7);
         UnregisterHotKey(this.Handle, HOTKEY_ID_F8);
+        UnregisterHotKey(this.Handle, HOTKEY_ID_F9);
+        UnregisterHotKey(this.Handle, HOTKEY_ID_F10);
+        if (tundraModule != null) tundraModule.Dispose();
         isRunning = false;
         if (botThread != null && botThread.IsAlive)
         {
